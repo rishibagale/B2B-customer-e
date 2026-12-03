@@ -74,8 +74,8 @@
             <td class="px-4 py-3 font-mono text-slate-300">{{ run.model_used }}</td>
             <td class="px-4 py-3">
               <div class="text-slate-200">{{ run.action_taken }}</div>
-              {% if run.decision_json and run.decision_json.get("title") %}
-              <div class="text-[11px] text-slate-400 max-w-xs truncate">{{ run.decision_json.get("title") }}</div>
+              {% if run.decision_json and (run.decision_json.get("issue_title") or run.decision_json.get("title")) %}
+              <div class="text-[11px] text-slate-400 max-w-xs truncate">{{ run.decision_json.get("issue_title") or run.decision_json.get("title") }}</div>
               {% endif %}
             </td>
             <td class="px-4 py-3 text-slate-300">{{ "%.1f"|format(run.latency_ms) }} ms</td>

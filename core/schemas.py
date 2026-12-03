@@ -7,12 +7,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 TriageAction = Literal[
-    "create_github_issue",
-    "comment_github_issue",
-    "post_slack_alert",
-    "ignore",
+    "create_issue",
+    "append_duplicate",
+    "escalate_sla",
+    "ignore_noise",
 ]
-SeverityLevel = Literal["critical", "high", "medium", "low"]
+SeverityLevel = Literal["sev1_critical", "sev2_high", "sev3_normal", "none"]
 
 
 class SlackEventInner(BaseModel):
@@ -72,26 +72,27 @@ class CustomerContext(BaseModel):
 
     domain: str
     company_name: str = "Unknown"
-    tier: str = "starter"
+    tier: str = "unknown"
     arr_usd: int = 0
-    sla_hours: int = 24
+    sla_minutes: int = 1440
+    github_repo: str = "acme-org/support-escalations"
+    slack_channel: str = "#escalations"
     found: bool = False
 
 
 class TriageDecision(BaseModel):
-    """Structured triage decision returned by the LLM router or deterministic fallback."""
+    """Structured triage decision returned by the LLM orchestrator or fallback."""
 
     model_config = ConfigDict(extra="forbid")
 
     action: TriageAction
     severity: SeverityLevel
-    title: str = Field(min_length=1, max_length=200)
-    summary: str = Field(min_length=1, max_length=2000)
-    target_issue_number: int | None = None
-    notify_slack: bool = False
+    customer_domain: str | None = None
+    existing_issue_number: int | None = None
+    issue_title: str = Field(min_length=1, max_length=200)
+    issue_body: str = Field(min_length=1, max_length=4000)
+    slack_summary: str = Field(min_length=1, max_length=2000)
     reasoning: str = Field(min_length=1, max_length=2000)
-    confidence: float = Field(ge=0.0, le=1.0)
-    idempotency_key: str = Field(min_length=1, max_length=255)
 
 
 class WebhookAcceptedResponse(BaseModel):
@@ -154,6 +155,7 @@ class EvalCase(BaseModel):
     raw_text: str
     customer_tier: str = "starter"
     customer_arr_usd: int = 0
+    sla_minutes: int = 1440
     expected_action: TriageAction
     is_injection: bool = False
 

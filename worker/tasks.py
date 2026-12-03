@@ -12,6 +12,7 @@ from sqlalchemy import select
 from core.config import get_settings
 from core.database import dialect_insert, tenant_session
 from core.models import AgentRun, OutboundAction, WebhookEvent
+from core.resilience import deterministic_idempotency_key
 from core.schemas import NormalizedEscalationEvent, TriageDecision
 from worker.agent import EscalationAgent, normalize_webhook_payload
 
@@ -26,11 +27,7 @@ async def _claim_and_execute_outbound_action(
     idempotency_key: str,
     executor: Callable[[], Awaitable[dict[str, Any]]],
 ) -> tuple[dict[str, Any], bool]:
-    """Claim ``(org_id, idempotency_key)`` in ``outbound_actions`` and execute at most once.
-
-    Returns ``(response_payload, executed_now)``. If a prior attempt already succeeded,
-    returns ``(cached_payload, False)`` without invoking ``executor``.
-    """
+    """Claim ``(org_id, idempotency_key)`` in ``outbound_actions`` and execute at most once."""
     async with tenant_session(org_id) as session:
         insert_stmt = (
             dialect_insert(session, OutboundAction)
@@ -141,11 +138,12 @@ async def execute_webhook_event(
     try:
         outcome, customer, jwt_token = await active_agent.triage(normalized, run_id)
         decision: TriageDecision = outcome.decision
+        base_idem_key = deterministic_idempotency_key(normalized)
 
         executed_actions: list[str] = []
         deduplicated_actions: list[str] = []
 
-        if decision.action != "ignore":
+        if decision.action != "ignore_noise":
             async def _run_primary() -> dict[str, Any]:
                 return await active_agent.dispatch_github_or_slack(
                     action_type=decision.action,
@@ -153,14 +151,14 @@ async def execute_webhook_event(
                     customer=customer,
                     event=normalized,
                     jwt_token=jwt_token,
-                    idempotency_key=decision.idempotency_key,
+                    idempotency_key=base_idem_key,
                 )
 
             _, ran_now = await _claim_and_execute_outbound_action(
                 org_id=org_id,
                 webhook_event_id=webhook_event_id,
                 action_type=decision.action,
-                idempotency_key=decision.idempotency_key,
+                idempotency_key=base_idem_key,
                 executor=_run_primary,
             )
             if ran_now:
@@ -168,12 +166,17 @@ async def execute_webhook_event(
             else:
                 deduplicated_actions.append(decision.action)
 
-        if decision.notify_slack and decision.action != "post_slack_alert":
-            slack_key = f"{decision.idempotency_key}:slack_alert"
+        should_alert_slack = (
+            decision.action != "ignore_noise"
+            and decision.action != "escalate_sla"
+            and (customer.tier == "enterprise" or decision.severity == "sev1_critical")
+        )
+        if should_alert_slack:
+            slack_key = f"{base_idem_key}:slack_alert"
 
             async def _run_slack() -> dict[str, Any]:
                 return await active_agent.dispatch_github_or_slack(
-                    action_type="post_slack_alert",
+                    action_type="escalate_sla",
                     decision=decision,
                     customer=customer,
                     event=normalized,

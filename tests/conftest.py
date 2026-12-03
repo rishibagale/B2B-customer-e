@@ -17,7 +17,7 @@ from sqlalchemy import delete
 
 from api.main import app as fastapi_app
 from core.database import admin_session, configure_engines, dispose_engines, get_app_engine
-from core.models import ApiKey, Base, CustomerAccount, Organization
+from core.models import ApiKey, Base, Customer, CustomerTier, Organization
 from core.security import generate_api_key
 
 
@@ -129,21 +129,25 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
                     key_hash=hash_b,
                     is_active=True,
                 ),
-                CustomerAccount(
+                Customer(
                     org_id=org_a_id,
-                    domain="alpha-client.example",
-                    company_name="Alpha Client Corp",
-                    tier="enterprise",
-                    arr_usd=180000,
-                    sla_hours=4,
+                    domain="stripe-enterprise.com",
+                    company_name="Stripe Enterprise",
+                    tier=CustomerTier.ENTERPRISE,
+                    arr_usd=240000,
+                    sla_minutes=30,
+                    github_repo="acme-cloud/core-platform",
+                    slack_channel="#escalations-enterprise",
                 ),
-                CustomerAccount(
+                Customer(
                     org_id=org_b_id,
-                    domain="beta-client.example",
-                    company_name="Beta Client LLC",
-                    tier="growth",
-                    arr_usd=45000,
-                    sla_hours=12,
+                    domain="wayne-enterprise.com",
+                    company_name="Wayne Enterprises",
+                    tier=CustomerTier.GROWTH,
+                    arr_usd=48000,
+                    sla_minutes=240,
+                    github_repo="globex-systems/cloud-api",
+                    slack_channel="#escalations-growth",
                 ),
             ]
         )
@@ -152,13 +156,13 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
         org_id=org_a_id,
         slug=f"org-a-{suffix}",
         api_key=key_a,
-        domain="alpha-client.example",
+        domain="stripe-enterprise.com",
     )
     tenant_b = TenantFixture(
         org_id=org_b_id,
         slug=f"org-b-{suffix}",
         api_key=key_b,
-        domain="beta-client.example",
+        domain="wayne-enterprise.com",
     )
 
     try:

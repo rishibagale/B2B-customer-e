@@ -1,5 +1,6 @@
 """SQLAlchemy 2.0 ORM models with cross-dialect support for PostgreSQL RLS and SQLite tests."""
 
+import enum
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,10 +19,21 @@ from sqlalchemy import (
     Uuid,
     func,
 )
+from sqlalchemy import (
+    Enum as SAEnum,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 JSONBCompat = JSON().with_variant(JSONB(), "postgresql")
+
+
+class CustomerTier(str, enum.Enum):
+    """Contract tier governing customer SLA and escalation priority."""
+
+    ENTERPRISE = "enterprise"
+    GROWTH = "growth"
+    STARTER = "starter"
 
 
 class Base(DeclarativeBase):
@@ -64,6 +76,43 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     organization: Mapped[Organization] = relationship(back_populates="api_keys")
+
+
+class Customer(Base):
+    """Tenant-scoped B2B customer contract profile with SLA and escalation routing targets."""
+
+    __tablename__ = "customers"
+    __table_args__ = (
+        UniqueConstraint("org_id", "domain", name="uq_customers_org_domain"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    org_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    company_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    tier: Mapped[CustomerTier] = mapped_column(
+        SAEnum(
+            CustomerTier,
+            name="customer_tier",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            native_enum=False,
+            length=32,
+        ),
+        nullable=False,
+        default=CustomerTier.STARTER,
+    )
+    arr_usd: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sla_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=1440)
+    github_repo: Mapped[str] = mapped_column(String(255), nullable=False)
+    slack_channel: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
 
 class CustomerAccount(Base):

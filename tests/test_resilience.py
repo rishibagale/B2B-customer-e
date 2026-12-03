@@ -26,8 +26,8 @@ def _sample_event() -> NormalizedEscalationEvent:
         webhook_event_id=uuid4(),
         source="email",
         external_event_id="msg-resilience-1",
-        sender_email="ops@alpha-client.example",
-        sender_domain="alpha-client.example",
+        sender_email="ops@stripe-enterprise.com",
+        sender_domain="stripe-enterprise.com",
         subject="Production SSO returning 500",
         raw_text="Enterprise users cannot log in due to 500 error in SAML callback.",
     )
@@ -35,11 +35,13 @@ def _sample_event() -> NormalizedEscalationEvent:
 
 def _sample_customer() -> CustomerContext:
     return CustomerContext(
-        domain="alpha-client.example",
-        company_name="Alpha Client Corp",
+        domain="stripe-enterprise.com",
+        company_name="Stripe Enterprise",
         tier="enterprise",
-        arr_usd=180000,
-        sla_hours=4,
+        arr_usd=240000,
+        sla_minutes=30,
+        github_repo="acme-cloud/core-platform",
+        slack_channel="#escalations-enterprise",
         found=True,
     )
 
@@ -88,15 +90,14 @@ async def test_llm_failover_primary_to_secondary() -> None:
         return None
 
     secondary_payload = {
-        "action": "create_github_issue",
-        "severity": "critical",
-        "title": "SSO SAML 500 outage",
-        "summary": "Enterprise SSO failing with HTTP 500.",
-        "target_issue_number": None,
-        "notify_slack": True,
+        "action": "create_issue",
+        "severity": "sev1_critical",
+        "customer_domain": "stripe-enterprise.com",
+        "existing_issue_number": None,
+        "issue_title": "SSO SAML 500 outage",
+        "issue_body": "Enterprise SSO failing with HTTP 500 on /sso/acs.",
+        "slack_summary": "[sev1_critical] Stripe Enterprise SSO SAML 500 outage",
         "reasoning": "Enterprise production auth outage.",
-        "confidence": 0.96,
-        "idempotency_key": "email:test-failover",
     }
 
     with respx.mock(assert_all_called=True) as mock:
@@ -124,7 +125,8 @@ async def test_llm_failover_primary_to_secondary() -> None:
     assert openai_route.call_count == 2
     assert anthropic_route.call_count == 1
     assert outcome.model_used == settings.secondary_llm_model
-    assert outcome.decision.action == "create_github_issue"
+    assert outcome.decision.action == "create_issue"
+    assert outcome.decision.severity == "sev1_critical"
     assert outcome.cost_usd > 0.0
     assert outcome.used_fallback is False
 
@@ -143,15 +145,14 @@ async def test_local_openai_compatible_alternate_when_cloud_keys_absent() -> Non
     customer = _sample_customer()
 
     local_payload = {
-        "action": "create_github_issue",
-        "severity": "critical",
-        "title": "Local LLM Triaged SSO Outage",
-        "summary": "SAML returning 500",
-        "target_issue_number": None,
-        "notify_slack": True,
+        "action": "create_issue",
+        "severity": "sev1_critical",
+        "customer_domain": "stripe-enterprise.com",
+        "existing_issue_number": None,
+        "issue_title": "Local LLM Triaged SSO Outage",
+        "issue_body": "SAML returning 500.",
+        "slack_summary": "[sev1_critical] Stripe Enterprise SSO outage",
         "reasoning": "Triaged by local open-weights model.",
-        "confidence": 0.91,
-        "idempotency_key": "email:local-llm",
     }
 
     with respx.mock(assert_all_called=True) as mock:
@@ -205,8 +206,8 @@ async def test_deterministic_fallback_when_all_llms_fail() -> None:
 
     assert outcome.used_fallback is True
     assert outcome.model_used == "rule-based-fallback"
-    assert outcome.decision.action == "create_github_issue"
-    assert outcome.decision.severity == "critical"
+    assert outcome.decision.action == "create_issue"
+    assert outcome.decision.severity == "sev1_critical"
     assert outcome.cost_usd == 0.0
 
 
@@ -232,7 +233,7 @@ async def test_worker_retry_and_dlq_transition(
                 external_event_id=ext_id,
                 payload={
                     "message_id": ext_id,
-                    "from_email": "ops@alpha-client.example",
+                    "from_email": "ops@stripe-enterprise.com",
                     "subject": "Crash test",
                     "body": "Body",
                 },
@@ -276,3 +277,60 @@ async def test_worker_retry_and_dlq_transition(
     assert evt.status == "dlq"
     assert latest_run.status == "dlq"
     assert "Simulated hard worker crash" in (latest_run.error_message or "")
+
+
+async def test_github_slack_mcp_live_mode_executes_resilient_http_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When DRY_RUN=False with tokens set, github_slack_mcp executes resilient GitHub/Slack HTTP calls."""
+    from core.security import InternalMCPClaims
+    from mcp_servers import github_slack_mcp
+    from mcp_servers.auth import _locked_mcp_claims
+
+    live_settings = Settings(
+        dry_run=False,
+        github_token="ghp_test_token",
+        slack_bot_token="xoxb_test_token",
+    )
+    monkeypatch.setattr(github_slack_mcp, "get_settings", lambda: live_settings)
+
+    org_id = uuid4()
+    tok = _locked_mcp_claims.set(InternalMCPClaims(org_id=org_id, run_id="r-live", sub="worker"))
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            gh_route = mock.post("https://api.github.com/repos/acme-cloud/core-platform/issues").mock(
+                side_effect=[
+                    httpx.Response(429, headers={"Retry-After": "0.01"}),
+                    httpx.Response(
+                        201,
+                        json={
+                            "number": 901,
+                            "title": "Live Issue",
+                            "html_url": "https://github.com/acme-cloud/core-platform/issues/901",
+                        },
+                    ),
+                ]
+            )
+            slack_route = mock.post("https://slack.com/api/chat.postMessage").mock(
+                return_value=httpx.Response(200, json={"ok": True, "ts": "1700000000.1234"})
+            )
+
+            issue_res = await github_slack_mcp.create_github_issue(
+                repo="acme-cloud/core-platform",
+                title="Live Issue",
+                body="Live body",
+                labels=["escalation"],
+            )
+            slack_res = await github_slack_mcp.post_slack_alert(
+                channel="#escalations-enterprise",
+                text="Live alert",
+            )
+    finally:
+        _locked_mcp_claims.reset(tok)
+
+    assert gh_route.call_count == 2
+    assert slack_route.call_count == 1
+    assert issue_res["dry_run"] is False
+    assert issue_res["issue_number"] == 901
+    assert slack_res["dry_run"] is False
+    assert slack_res["ok"] is True

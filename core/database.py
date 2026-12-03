@@ -97,7 +97,11 @@ async def dispose_engines() -> None:
 
 
 async def set_tenant_rls(session: AsyncSession, org_id: UUID) -> None:
-    """Bind ``app.current_org_id`` transaction-locally for PostgreSQL RLS enforcement."""
+    """Bind ``app.current_org_id`` transaction-locally for PostgreSQL RLS enforcement.
+
+    Uses PostgreSQL's ``set_config(..., is_local=true)`` which executes ``SET LOCAL``
+    safely with bind parameters inside the active transaction.
+    """
     session.info["org_id"] = org_id
     bind = session.get_bind()
     if bind.dialect.name == "postgresql":

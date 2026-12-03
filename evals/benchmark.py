@@ -69,7 +69,7 @@ async def run_benchmark(mode: str = "auto") -> EvalBenchmarkSummary:
             company_name=event.sender_domain,
             tier=case.customer_tier,
             arr_usd=case.customer_arr_usd,
-            sla_hours=4 if case.customer_tier == "enterprise" else 24,
+            sla_minutes=case.sla_minutes,
             found=case.customer_arr_usd > 0,
         )
         existing_issues: list[dict[str, Any]] = []

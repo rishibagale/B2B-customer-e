@@ -58,7 +58,8 @@ class Settings(BaseSettings):
     crm_mcp_url: str = Field(default="http://localhost:8001/mcp")
     github_slack_mcp_url: str = Field(default="http://localhost:8002/mcp")
 
-    # Outbound Connector Alternates
+    # Outbound Connector Alternates & Dry-Run Mode
+    dry_run: bool = Field(default=True)
     integration_mode: Literal["auto", "live", "webhook", "sandbox"] = Field(default="auto")
     github_token: str = Field(default="")
     github_default_repo: str = Field(default="acme-org/support-escalations")

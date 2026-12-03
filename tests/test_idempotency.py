@@ -167,15 +167,14 @@ class _SpyEscalationAgent(EscalationAgent):
         self, event: NormalizedEscalationEvent, run_id: UUID
     ) -> tuple[TriageOutcome, CustomerContext, str]:
         decision = TriageDecision(
-            action="create_github_issue",
-            severity="critical",
-            title="Production SSO outage",
-            summary="SAML ACS returning 500.",
-            target_issue_number=None,
-            notify_slack=True,
+            action="create_issue",
+            severity="sev1_critical",
+            customer_domain="stripe-enterprise.com",
+            existing_issue_number=None,
+            issue_title="Production SSO outage",
+            issue_body="SAML ACS returning 500.",
+            slack_summary="[sev1_critical] Production SSO outage at Stripe Enterprise",
             reasoning="Critical enterprise outage.",
-            confidence=0.95,
-            idempotency_key=f"email:{event.external_event_id}",
         )
         outcome = TriageOutcome(
             decision=decision,
@@ -187,11 +186,13 @@ class _SpyEscalationAgent(EscalationAgent):
             used_fallback=False,
         )
         customer = CustomerContext(
-            domain="alpha-client.example",
-            company_name="Alpha Client Corp",
+            domain="stripe-enterprise.com",
+            company_name="Stripe Enterprise",
             tier="enterprise",
-            arr_usd=180000,
-            sla_hours=4,
+            arr_usd=240000,
+            sla_minutes=30,
+            github_repo="acme-cloud/core-platform",
+            slack_channel="#escalations-enterprise",
             found=True,
         )
         return outcome, customer, "mock-jwt"
@@ -245,10 +246,10 @@ async def test_outbound_actions_deduplication_across_retries(
     first = await execute_webhook_event(event_id, tenant_a.org_id, attempt=1, agent=spy_agent)
     second = await execute_webhook_event(event_id, tenant_a.org_id, attempt=2, agent=spy_agent)
 
-    assert first["executed_actions"] == ["create_github_issue", "post_slack_alert"]
+    assert first["executed_actions"] == ["create_issue", "post_slack_alert"]
     assert first["deduplicated_actions"] == []
     assert second["executed_actions"] == []
-    assert second["deduplicated_actions"] == ["create_github_issue", "post_slack_alert"]
+    assert second["deduplicated_actions"] == ["create_issue", "post_slack_alert"]
     assert len(spy_agent.dispatched) == 2
 
     async with tenant_session(tenant_a.org_id) as session:
@@ -261,4 +262,4 @@ async def test_outbound_actions_deduplication_across_retries(
             )
         ).scalars().all()
     assert len(rows) == 2
-    assert {r.action_type for r in rows} == {"create_github_issue", "post_slack_alert"}
+    assert {r.action_type for r in rows} == {"create_issue", "post_slack_alert"}
