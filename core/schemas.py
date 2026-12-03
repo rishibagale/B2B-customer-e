@@ -115,6 +115,7 @@ class AgentRunRead(BaseModel):
     model_used: str
     action_taken: str
     decision_json: dict[str, Any] | None = None
+    mcp_tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     prompt_tokens: int
     completion_tokens: int
     total_cost_usd: float

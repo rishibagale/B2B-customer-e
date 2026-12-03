@@ -44,7 +44,8 @@
             <th class="px-4 py-3">Event / Source</th>
             <th class="px-4 py-3">Status</th>
             <th class="px-4 py-3">Model</th>
-            <th class="px-4 py-3">Action</th>
+            <th class="px-4 py-3">TriageDecision</th>
+            <th class="px-4 py-3">MCP Tool Calls</th>
             <th class="px-4 py-3">Latency</th>
             <th class="px-4 py-3">Tokens / Cost</th>
             <th class="px-4 py-3 text-right">Controls</th>
@@ -52,7 +53,7 @@
         </thead>
         <tbody class="divide-y divide-slate-800/80">
           {% for run in summary.runs %}
-          <tr class="hover:bg-slate-800/40">
+          <tr class="hover:bg-slate-800/40 align-top">
             <td class="px-4 py-3">
               <div class="font-medium text-slate-200">{{ run.external_event_id or run.webhook_event_id }}</div>
               <div class="text-[11px] text-slate-400">{{ run.source or "webhook" }} · attempt #{{ run.attempt }}</div>
@@ -73,9 +74,27 @@
             </td>
             <td class="px-4 py-3 font-mono text-slate-300">{{ run.model_used }}</td>
             <td class="px-4 py-3">
-              <div class="text-slate-200">{{ run.action_taken }}</div>
-              {% if run.decision_json and (run.decision_json.get("issue_title") or run.decision_json.get("title")) %}
-              <div class="text-[11px] text-slate-400 max-w-xs truncate">{{ run.decision_json.get("issue_title") or run.decision_json.get("title") }}</div>
+              <div class="text-slate-200 font-medium">{{ run.action_taken }}</div>
+              {% if run.decision_json %}
+              <div class="text-[11px] text-slate-400 max-w-xs truncate">{{ run.decision_json.get("issue_title") or run.decision_json.get("title") or "" }}</div>
+              <details class="mt-1">
+                <summary class="cursor-pointer text-[11px] text-indigo-300 hover:text-indigo-200">Inspect TriageDecision</summary>
+                <pre class="mt-1 p-2 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-300 max-w-sm overflow-x-auto whitespace-pre-wrap">{{ run.decision_json | tojson(indent=2) }}</pre>
+              </details>
+              {% endif %}
+            </td>
+            <td class="px-4 py-3">
+              {% if run.mcp_tool_calls %}
+              <div class="space-y-1">
+                {% for call in run.mcp_tool_calls %}
+                <div class="text-[11px] px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-300 font-mono">
+                  <span class="text-indigo-300">{{ call.get("tool") }}</span>
+                  <span class="text-slate-500">({{ "%.1f"|format(call.get("duration_ms", 0)) }}ms · {{ call.get("status", "ok") }})</span>
+                </div>
+                {% endfor %}
+              </div>
+              {% else %}
+              <span class="text-slate-500">—</span>
               {% endif %}
             </td>
             <td class="px-4 py-3 text-slate-300">{{ "%.1f"|format(run.latency_ms) }} ms</td>
@@ -101,7 +120,7 @@
           </tr>
           {% else %}
           <tr>
-            <td colspan="7" class="px-4 py-8 text-center text-slate-400">
+            <td colspan="8" class="px-4 py-8 text-center text-slate-400">
               No runs recorded yet for {{ tenant_slug }}. Send a webhook via <code>escalation-cli send-webhook</code>.
             </td>
           </tr>

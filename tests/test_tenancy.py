@@ -470,6 +470,13 @@ async def test_e2e_llm_tool_loop_with_mcp_and_enterprise_slack_alert(
         assert run_row.model_used == "gpt-4o-mini"
         assert run_row.decision_json is not None
         assert run_row.decision_json["action"] == "create_issue"
+        assert run_row.mcp_tool_calls is not None
+        called_tools = [c["tool"] for c in run_row.mcp_tool_calls]
+        assert "lookup_customer_by_domain" in called_tools
+        assert "search_open_issues" in called_tools
+        assert "create_github_issue" in called_tools
+        assert "post_slack_alert" in called_tools
+        assert any(c["phase"] == "llm_tool_loop" for c in run_row.mcp_tool_calls)
 
         # Org B querying github_slack_mcp must not see Org A's dry-run created issue
         org_b_jwt = mint_internal_mcp_jwt(

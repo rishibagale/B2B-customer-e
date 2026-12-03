@@ -1,5 +1,6 @@
 """arq background tasks enforcing outbound_actions idempotency and DLQ state transitions."""
 
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from core.database import dialect_insert, tenant_session
 from core.models import AgentRun, OutboundAction, WebhookEvent
 from core.resilience import deterministic_idempotency_key
 from core.schemas import NormalizedEscalationEvent, TriageDecision
+from core.telemetry import measure_latency
 from worker.agent import EscalationAgent, normalize_webhook_payload
 
 logger = logging.getLogger(__name__)
@@ -136,65 +138,80 @@ async def execute_webhook_event(
         run_id = run_row.id
 
     try:
-        outcome, customer, jwt_token = await active_agent.triage(normalized, run_id)
-        decision: TriageDecision = outcome.decision
-        base_idem_key = deterministic_idempotency_key(normalized)
+        with measure_latency() as total_timer:
+            tool_calls_log: list[dict[str, Any]] = []
+            triage_sig = inspect.signature(active_agent.triage)
+            if "tool_calls_log" in triage_sig.parameters:
+                outcome, customer, jwt_token = await active_agent.triage(
+                    normalized, run_id, tool_calls_log=tool_calls_log
+                )
+            else:
+                outcome, customer, jwt_token = await active_agent.triage(normalized, run_id)
+            decision: TriageDecision = outcome.decision
+            base_idem_key = deterministic_idempotency_key(normalized)
 
-        executed_actions: list[str] = []
-        deduplicated_actions: list[str] = []
+            executed_actions: list[str] = []
+            deduplicated_actions: list[str] = []
+            dispatch_sig = inspect.signature(active_agent.dispatch_github_or_slack)
 
-        if decision.action != "ignore_noise":
-            async def _run_primary() -> dict[str, Any]:
-                return await active_agent.dispatch_github_or_slack(
+            if decision.action != "ignore_noise":
+                async def _run_primary() -> dict[str, Any]:
+                    kwargs: dict[str, Any] = {
+                        "action_type": decision.action,
+                        "decision": decision,
+                        "customer": customer,
+                        "event": normalized,
+                        "jwt_token": jwt_token,
+                        "idempotency_key": base_idem_key,
+                    }
+                    if "tool_calls_log" in dispatch_sig.parameters:
+                        kwargs["tool_calls_log"] = tool_calls_log
+                    return await active_agent.dispatch_github_or_slack(**kwargs)
+
+                _, ran_now = await _claim_and_execute_outbound_action(
+                    org_id=org_id,
+                    webhook_event_id=webhook_event_id,
                     action_type=decision.action,
-                    decision=decision,
-                    customer=customer,
-                    event=normalized,
-                    jwt_token=jwt_token,
                     idempotency_key=base_idem_key,
+                    executor=_run_primary,
                 )
+                if ran_now:
+                    executed_actions.append(decision.action)
+                else:
+                    deduplicated_actions.append(decision.action)
 
-            _, ran_now = await _claim_and_execute_outbound_action(
-                org_id=org_id,
-                webhook_event_id=webhook_event_id,
-                action_type=decision.action,
-                idempotency_key=base_idem_key,
-                executor=_run_primary,
+            should_alert_slack = (
+                decision.action != "ignore_noise"
+                and decision.action != "escalate_sla"
+                and (customer.tier == "enterprise" or decision.severity == "sev1_critical")
             )
-            if ran_now:
-                executed_actions.append(decision.action)
-            else:
-                deduplicated_actions.append(decision.action)
+            if should_alert_slack:
+                slack_key = f"{base_idem_key}:slack_alert"
 
-        should_alert_slack = (
-            decision.action != "ignore_noise"
-            and decision.action != "escalate_sla"
-            and (customer.tier == "enterprise" or decision.severity == "sev1_critical")
-        )
-        if should_alert_slack:
-            slack_key = f"{base_idem_key}:slack_alert"
+                async def _run_slack() -> dict[str, Any]:
+                    kwargs: dict[str, Any] = {
+                        "action_type": "escalate_sla",
+                        "decision": decision,
+                        "customer": customer,
+                        "event": normalized,
+                        "jwt_token": jwt_token,
+                        "idempotency_key": slack_key,
+                    }
+                    if "tool_calls_log" in dispatch_sig.parameters:
+                        kwargs["tool_calls_log"] = tool_calls_log
+                    return await active_agent.dispatch_github_or_slack(**kwargs)
 
-            async def _run_slack() -> dict[str, Any]:
-                return await active_agent.dispatch_github_or_slack(
-                    action_type="escalate_sla",
-                    decision=decision,
-                    customer=customer,
-                    event=normalized,
-                    jwt_token=jwt_token,
+                _, ran_slack = await _claim_and_execute_outbound_action(
+                    org_id=org_id,
+                    webhook_event_id=webhook_event_id,
+                    action_type="post_slack_alert",
                     idempotency_key=slack_key,
+                    executor=_run_slack,
                 )
-
-            _, ran_slack = await _claim_and_execute_outbound_action(
-                org_id=org_id,
-                webhook_event_id=webhook_event_id,
-                action_type="post_slack_alert",
-                idempotency_key=slack_key,
-                executor=_run_slack,
-            )
-            if ran_slack:
-                executed_actions.append("post_slack_alert")
-            else:
-                deduplicated_actions.append("post_slack_alert")
+                if ran_slack:
+                    executed_actions.append("post_slack_alert")
+                else:
+                    deduplicated_actions.append("post_slack_alert")
 
         final_status = "fallback" if outcome.used_fallback else "completed"
         now = datetime.now(UTC)
@@ -209,10 +226,11 @@ async def execute_webhook_event(
             run_row.model_used = outcome.model_used
             run_row.action_taken = decision.action
             run_row.decision_json = decision.model_dump(mode="json")
+            run_row.mcp_tool_calls = tool_calls_log
             run_row.prompt_tokens = outcome.prompt_tokens
             run_row.completion_tokens = outcome.completion_tokens
             run_row.total_cost_usd = outcome.cost_usd
-            run_row.latency_ms = outcome.latency_ms
+            run_row.latency_ms = max(total_timer.elapsed_ms, outcome.latency_ms)
             run_row.completed_at = now
 
             event_row = (

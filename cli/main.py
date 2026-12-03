@@ -301,9 +301,38 @@ def build_scenario_payload(
     return payload, "/webhooks/email"
 
 
+async def _mint_default_org_key(slug: str = "acme-cloud") -> str:
+    """Mint a CLI demo API key for ``slug`` when ``--org-key`` is omitted."""
+    plaintext, prefix, key_hash = generate_api_key()
+    async with admin_session() as session:
+        org = (
+            await session.execute(select(Organization).where(Organization.slug == slug))
+        ).scalar_one_or_none()
+        if org is None:
+            raise typer.BadParameter(
+                f"Organization '{slug}' not found. Run `python -m cli.main seed-demo` first or pass --org-key."
+            )
+        session.add(
+            ApiKey(
+                org_id=org.id,
+                name=f"cli-auto-{uuid4().hex[:6]}",
+                key_prefix=prefix,
+                key_hash=key_hash,
+                is_active=True,
+            )
+        )
+    await dispose_engines()
+    return plaintext
+
+
 @app.command("send-webhook")
 def send_webhook(
-    org_key: str = typer.Option(..., "--org-key", "--api-key", help="Tenant sk_live_* API key"),
+    org_key: str | None = typer.Option(
+        None,
+        "--org-key",
+        "--api-key",
+        help="Tenant sk_live_* API key (if omitted, mints a key on seeded acme-cloud)",
+    ),
     provider: str = typer.Option("email", "--provider", "--source", help="Webhook provider: slack | email"),
     scenario: str = typer.Option(
         "enterprise-bug",
@@ -320,6 +349,10 @@ def send_webhook(
         raise typer.BadParameter(
             "scenario must be enterprise-bug | duplicate-bug | noise | prompt-injection"
         )
+
+    resolved_key = org_key or asyncio.run(_mint_default_org_key("acme-cloud"))
+    if not org_key:
+        console.print(f"[cyan]Auto-minted Acme Cloud key (paste into Ops Dashboard):[/cyan] {resolved_key}")
 
     settings = get_settings()
     ts = str(int(time.time()))
@@ -346,12 +379,14 @@ def send_webhook(
         }
 
     headers = {
-        "Authorization": f"Bearer {org_key}",
+        "Authorization": f"Bearer {resolved_key}",
         "Content-Type": "application/json",
         **sig_headers,
     }
     endpoint = f"{url.rstrip('/')}{route_path}"
-    response = httpx.post(endpoint, content=raw_body, headers=headers, timeout=15.0)
+    is_local = "://localhost" in endpoint or "://127.0.0.1" in endpoint
+    with httpx.Client(timeout=15.0, trust_env=not is_local) as client:
+        response = client.post(endpoint, content=raw_body, headers=headers)
     console.print(
         Panel(
             f"POST {endpoint}\nScenario: {scenario}\nStatus: {response.status_code}\nBody: {response.text}",

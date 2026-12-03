@@ -6,15 +6,18 @@ import re
 from collections.abc import Callable
 from email.utils import parseaddr
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
+import httpx2
 from mcp import ClientSession
-from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+from mcp.client.streamable_http import streamable_http_client
 
 from core.config import Settings, get_settings
 from core.resilience import LLMRouter, TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
 from core.security import mint_internal_mcp_jwt
+from core.telemetry import measure_latency
 
 logger = logging.getLogger(__name__)
 
@@ -162,11 +165,16 @@ class StreamableMCPCaller:
     ) -> Any:
         """Connect over Streamable HTTP, initialize MCP session, and execute a tool."""
         headers = {"Authorization": f"Bearer {jwt_token}"}
-        http_client = (
-            self._http_client_factory(server_url, headers)
-            if self._http_client_factory is not None
-            else create_mcp_http_client(headers=headers)
-        )
+        if self._http_client_factory is not None:
+            http_client = self._http_client_factory(server_url, headers)
+        else:
+            host = (urlparse(server_url).hostname or "").lower()
+            is_internal = host in ("localhost", "127.0.0.1", "::1") or "." not in host
+            http_client = httpx2.AsyncClient(
+                headers=headers,
+                timeout=httpx2.Timeout(30.0, read=300.0),
+                trust_env=not is_internal,
+            )
         async with (
             http_client,
             streamable_http_client(server_url, http_client=http_client) as (
@@ -204,19 +212,77 @@ class EscalationAgent:
             ttl_seconds=self.settings.jwt_ttl_seconds,
         )
 
+    async def _traced_mcp_call(
+        self,
+        *,
+        server_name: str,
+        server_url: str,
+        jwt_token: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        phase: str,
+        tool_calls_log: list[dict[str, Any]] | None,
+    ) -> Any:
+        with measure_latency() as timer:
+            try:
+                result = await self.mcp_caller.call_tool(
+                    server_url, jwt_token, tool_name, arguments
+                )
+            except Exception as exc:
+                if tool_calls_log is not None:
+                    tool_calls_log.append(
+                        {
+                            "server": server_name,
+                            "tool": tool_name,
+                            "phase": phase,
+                            "arguments": arguments,
+                            "duration_ms": timer.elapsed_ms,
+                            "status": f"error: {exc}",
+                        }
+                    )
+                raise
+        if tool_calls_log is not None:
+            tool_calls_log.append(
+                {
+                    "server": server_name,
+                    "tool": tool_name,
+                    "phase": phase,
+                    "arguments": arguments,
+                    "duration_ms": timer.elapsed_ms,
+                    "status": "ok",
+                }
+            )
+        return result
+
     async def _execute_read_tool(
-        self, jwt_token: str, tool_name: str, arguments: dict[str, Any]
+        self,
+        jwt_token: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        tool_calls_log: list[dict[str, Any]] | None = None,
     ) -> Any:
         """Route read-only MCP tool calls requested by the LLM strictly with locked JWT."""
         if tool_name in ("lookup_customer_by_domain", "get_recent_escalations"):
             safe_args = {k: v for k, v in arguments.items() if k in ("domain", "limit")}
-            return await self.mcp_caller.call_tool(
-                self.settings.crm_mcp_url, jwt_token, tool_name, safe_args
+            return await self._traced_mcp_call(
+                server_name="crm-postgres-mcp",
+                server_url=self.settings.crm_mcp_url,
+                jwt_token=jwt_token,
+                tool_name=tool_name,
+                arguments=safe_args,
+                phase="llm_tool_loop",
+                tool_calls_log=tool_calls_log,
             )
         if tool_name == "search_open_issues":
             safe_args = {k: v for k, v in arguments.items() if k in ("repo", "query")}
-            return await self.mcp_caller.call_tool(
-                self.settings.github_slack_mcp_url, jwt_token, tool_name, safe_args
+            return await self._traced_mcp_call(
+                server_name="github-slack-mcp",
+                server_url=self.settings.github_slack_mcp_url,
+                jwt_token=jwt_token,
+                tool_name=tool_name,
+                arguments=safe_args,
+                phase="llm_tool_loop",
+                tool_calls_log=tool_calls_log,
             )
         raise ValueError(f"Unsupported read tool requested by model: {tool_name}")
 
@@ -224,6 +290,7 @@ class EscalationAgent:
         self,
         event: NormalizedEscalationEvent,
         run_id: UUID,
+        tool_calls_log: list[dict[str, Any]] | None = None,
     ) -> tuple[TriageOutcome, CustomerContext, str]:
         """Enrich via Streamable HTTP MCP, execute LLM triage loop, and return outcome."""
         jwt_token = self.mint_token(event.org_id, run_id)
@@ -232,11 +299,14 @@ class EscalationAgent:
         recent_escalations: list[dict[str, Any]] = []
         if event.sender_domain:
             try:
-                crm_data = await self.mcp_caller.call_tool(
-                    self.settings.crm_mcp_url,
-                    jwt_token,
-                    "lookup_customer_by_domain",
-                    {"domain": event.sender_domain},
+                crm_data = await self._traced_mcp_call(
+                    server_name="crm-postgres-mcp",
+                    server_url=self.settings.crm_mcp_url,
+                    jwt_token=jwt_token,
+                    tool_name="lookup_customer_by_domain",
+                    arguments={"domain": event.sender_domain},
+                    phase="mcp_enrichment",
+                    tool_calls_log=tool_calls_log,
                 )
                 if isinstance(crm_data, dict):
                     customer = CustomerContext.model_validate(
@@ -259,11 +329,14 @@ class EscalationAgent:
                 logger.warning("CRM lookup_customer_by_domain failed: %s", exc)
 
             try:
-                hist_data = await self.mcp_caller.call_tool(
-                    self.settings.crm_mcp_url,
-                    jwt_token,
-                    "get_recent_escalations",
-                    {"domain": event.sender_domain, "limit": 5},
+                hist_data = await self._traced_mcp_call(
+                    server_name="crm-postgres-mcp",
+                    server_url=self.settings.crm_mcp_url,
+                    jwt_token=jwt_token,
+                    tool_name="get_recent_escalations",
+                    arguments={"domain": event.sender_domain, "limit": 5},
+                    phase="mcp_enrichment",
+                    tool_calls_log=tool_calls_log,
                 )
                 if isinstance(hist_data, list):
                     recent_escalations = hist_data
@@ -272,14 +345,17 @@ class EscalationAgent:
 
         existing_issues: list[dict[str, Any]] = []
         try:
-            search_data = await self.mcp_caller.call_tool(
-                self.settings.github_slack_mcp_url,
-                jwt_token,
-                "search_open_issues",
-                {
+            search_data = await self._traced_mcp_call(
+                server_name="github-slack-mcp",
+                server_url=self.settings.github_slack_mcp_url,
+                jwt_token=jwt_token,
+                tool_name="search_open_issues",
+                arguments={
                     "repo": customer.github_repo,
                     "query": event.subject[:80] or event.raw_text[:80],
                 },
+                phase="mcp_enrichment",
+                tool_calls_log=tool_calls_log,
             )
             if isinstance(search_data, dict):
                 existing_issues = list(search_data.get("issues", []))
@@ -289,7 +365,7 @@ class EscalationAgent:
         wrapped_message = wrap_untrusted_message(event)
 
         async def _tool_exec(name: str, args: dict[str, Any]) -> Any:
-            return await self._execute_read_tool(jwt_token, name, args)
+            return await self._execute_read_tool(jwt_token, name, args, tool_calls_log)
 
         outcome = await self.llm_router.route_triage(
             event,
@@ -310,44 +386,54 @@ class EscalationAgent:
         event: NormalizedEscalationEvent,
         jwt_token: str,
         idempotency_key: str,
+        tool_calls_log: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Execute one idempotent outbound MCP action against ``github_slack_mcp``."""
         if action_type == "create_issue":
-            return await self.mcp_caller.call_tool(
-                self.settings.github_slack_mcp_url,
-                jwt_token,
-                "create_github_issue",
-                {
+            return await self._traced_mcp_call(
+                server_name="github-slack-mcp",
+                server_url=self.settings.github_slack_mcp_url,
+                jwt_token=jwt_token,
+                tool_name="create_github_issue",
+                arguments={
                     "repo": customer.github_repo,
                     "title": decision.issue_title,
                     "body": decision.issue_body,
                     "labels": ["escalation", decision.severity, customer.tier],
                 },
+                phase="outbound_dispatch",
+                tool_calls_log=tool_calls_log,
             )
 
         if action_type == "append_duplicate":
             if decision.existing_issue_number is None:
                 raise ValueError("append_duplicate requires existing_issue_number")
-            return await self.mcp_caller.call_tool(
-                self.settings.github_slack_mcp_url,
-                jwt_token,
-                "comment_github_issue",
-                {
+            return await self._traced_mcp_call(
+                server_name="github-slack-mcp",
+                server_url=self.settings.github_slack_mcp_url,
+                jwt_token=jwt_token,
+                tool_name="comment_github_issue",
+                arguments={
                     "repo": customer.github_repo,
                     "issue_number": decision.existing_issue_number,
                     "body": decision.issue_body,
                 },
+                phase="outbound_dispatch",
+                tool_calls_log=tool_calls_log,
             )
 
         if action_type == "escalate_sla":
-            return await self.mcp_caller.call_tool(
-                self.settings.github_slack_mcp_url,
-                jwt_token,
-                "post_slack_alert",
-                {
+            return await self._traced_mcp_call(
+                server_name="github-slack-mcp",
+                server_url=self.settings.github_slack_mcp_url,
+                jwt_token=jwt_token,
+                tool_name="post_slack_alert",
+                arguments={
                     "channel": customer.slack_channel,
                     "text": decision.slack_summary,
                 },
+                phase="outbound_dispatch",
+                tool_calls_log=tool_calls_log,
             )
 
         return {"status": "ignored", "idempotency_key": idempotency_key}

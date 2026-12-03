@@ -211,6 +211,9 @@ class AgentRun(Base):
     model_used: Mapped[str] = mapped_column(String(120), nullable=False, default="pending")
     action_taken: Mapped[str] = mapped_column(String(64), nullable=False, default="pending")
     decision_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBCompat, nullable=True)
+    mcp_tool_calls: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONBCompat, nullable=True
+    )
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)

@@ -74,6 +74,7 @@ async def fetch_tenant_runs_summary(
             model_used=run.model_used,
             action_taken=run.action_taken,
             decision_json=run.decision_json,
+            mcp_tool_calls=list(run.mcp_tool_calls or []),
             prompt_tokens=run.prompt_tokens,
             completion_tokens=run.completion_tokens,
             total_cost_usd=float(run.total_cost_usd),
