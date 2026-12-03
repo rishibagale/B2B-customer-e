@@ -1,0 +1,248 @@
+{% if is_partial %}
+<div class="space-y-6">
+  <div class="flex items-center justify-between">
+    <span class="text-xs font-medium px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+      Tenant: {{ tenant_slug }}
+    </span>
+    <span class="text-xs text-slate-400">Scoped by PostgreSQL RLS</span>
+  </div>
+
+  <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
+    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div class="text-xs text-slate-400">Total Runs</div>
+      <div class="text-2xl font-semibold text-white mt-1">{{ summary.total_runs }}</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div class="text-xs text-slate-400">DLQ Queue</div>
+      <div class="text-2xl font-semibold {% if summary.dlq_count > 0 %}text-rose-400{% else %}text-emerald-400{% endif %} mt-1">
+        {{ summary.dlq_count }}
+      </div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div class="text-xs text-slate-400">p50 Latency</div>
+      <div class="text-2xl font-semibold text-white mt-1">{{ "%.1f"|format(summary.p50_latency_ms) }} ms</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div class="text-xs text-slate-400">p95 Latency</div>
+      <div class="text-2xl font-semibold text-white mt-1">{{ "%.1f"|format(summary.p95_latency_ms) }} ms</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div class="text-xs text-slate-400">Total Token Cost</div>
+      <div class="text-2xl font-semibold text-emerald-300 mt-1">${{ "%.5f"|format(summary.total_cost_usd) }}</div>
+    </div>
+  </div>
+
+  <div class="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+      <h2 class="text-sm font-medium text-white">Recent Agent Runs</h2>
+      <span class="text-xs text-slate-400">Showing {{ summary.runs|length }} runs</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-left text-xs">
+        <thead class="bg-slate-950/60 text-slate-400 uppercase tracking-wider">
+          <tr>
+            <th class="px-4 py-3">Event / Source</th>
+            <th class="px-4 py-3">Status</th>
+            <th class="px-4 py-3">Model</th>
+            <th class="px-4 py-3">Action</th>
+            <th class="px-4 py-3">Latency</th>
+            <th class="px-4 py-3">Tokens / Cost</th>
+            <th class="px-4 py-3 text-right">Controls</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-800/80">
+          {% for run in summary.runs %}
+          <tr class="hover:bg-slate-800/40">
+            <td class="px-4 py-3">
+              <div class="font-medium text-slate-200">{{ run.external_event_id or run.webhook_event_id }}</div>
+              <div class="text-[11px] text-slate-400">{{ run.source or "webhook" }} · attempt #{{ run.attempt }}</div>
+            </td>
+            <td class="px-4 py-3">
+              {% if run.status == "completed" %}
+              <span class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">completed</span>
+              {% elif run.status == "fallback" %}
+              <span class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">fallback</span>
+              {% elif run.status in ("dlq", "failed") %}
+              <span class="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">{{ run.status }}</span>
+              {% else %}
+              <span class="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">{{ run.status }}</span>
+              {% endif %}
+              {% if run.error_message %}
+              <div class="text-[11px] text-rose-300 mt-1 max-w-xs truncate" title="{{ run.error_message }}">{{ run.error_message }}</div>
+              {% endif %}
+            </td>
+            <td class="px-4 py-3 font-mono text-slate-300">{{ run.model_used }}</td>
+            <td class="px-4 py-3">
+              <div class="text-slate-200">{{ run.action_taken }}</div>
+              {% if run.decision_json and run.decision_json.get("title") %}
+              <div class="text-[11px] text-slate-400 max-w-xs truncate">{{ run.decision_json.get("title") }}</div>
+              {% endif %}
+            </td>
+            <td class="px-4 py-3 text-slate-300">{{ "%.1f"|format(run.latency_ms) }} ms</td>
+            <td class="px-4 py-3 text-slate-300">
+              <div>{{ run.prompt_tokens + run.completion_tokens }} tok</div>
+              <div class="text-[11px] text-emerald-300">${{ "%.5f"|format(run.total_cost_usd) }}</div>
+            </td>
+            <td class="px-4 py-3 text-right">
+              {% if run.status in ("dlq", "failed") %}
+              <button
+                type="button"
+                hx-post="/api/runs/{{ run.id }}/replay"
+                hx-swap="none"
+                hx-on::after-request="htmx.trigger(document.body, 'refreshRuns')"
+                class="px-3 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium transition"
+              >
+                Replay DLQ
+              </button>
+              {% else %}
+              <span class="text-slate-500">—</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="7" class="px-4 py-8 text-center text-slate-400">
+              No runs recorded yet for {{ tenant_slug }}. Send a webhook via <code>escalation-cli send-webhook</code>.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+      <h2 class="text-sm font-medium text-white">Idempotent Outbound Actions (Live / Webhook / Sandbox)</h2>
+      <span class="text-xs text-slate-400">Unique on (org_id, idempotency_key)</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-left text-xs">
+        <thead class="bg-slate-950/60 text-slate-400 uppercase tracking-wider">
+          <tr>
+            <th class="px-4 py-2.5">Action</th>
+            <th class="px-4 py-2.5">Idempotency Key</th>
+            <th class="px-4 py-2.5">Status</th>
+            <th class="px-4 py-2.5">Target / Mode</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-800/80">
+          {% for act in outbound_actions %}
+          <tr>
+            <td class="px-4 py-2.5 text-slate-200 font-medium">{{ act.action_type }}</td>
+            <td class="px-4 py-2.5 font-mono text-slate-400">{{ act.idempotency_key }}</td>
+            <td class="px-4 py-2.5 text-emerald-300">{{ act.status }}</td>
+            <td class="px-4 py-2.5 text-slate-300">{{ act.target_ref or "—" }}</td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="4" class="px-4 py-6 text-center text-slate-500">No outbound dispatches yet.</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% else %}
+{% extends "base.html" %}
+{% block content %}
+<div class="space-y-6">
+  <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+    <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <div class="flex-1">
+        <label for="api-key-input" class="block text-xs font-medium uppercase tracking-wider text-slate-400 mb-1.5">
+          Tenant Bearer API Key (<code>sk_live_*</code>)
+        </label>
+        <input
+          id="api-key-input"
+          type="password"
+          placeholder="Paste sk_live_... from `make seed` or `create-org`"
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+        />
+      </div>
+      <div class="flex items-center gap-2">
+        <select
+          id="status-filter"
+          name="status"
+          class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200"
+        >
+          <option value="">All Statuses</option>
+          <option value="completed">Completed</option>
+          <option value="fallback">Fallback</option>
+          <option value="dlq">DLQ</option>
+          <option value="failed">Failed</option>
+          <option value="running">Running</option>
+        </select>
+        <button
+          id="connect-btn"
+          type="button"
+          class="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition"
+        >
+          Load Tenant Telemetry
+        </button>
+      </div>
+    </div>
+    <p id="auth-hint" class="text-xs text-slate-400 mt-2">
+      Key is kept strictly in browser <code>sessionStorage</code> and sent as <code>Authorization: Bearer</code> for tenant-isolated queries.
+    </p>
+  </section>
+
+  <section
+    id="runs-panel"
+    hx-get="/dashboard/partials/runs"
+    hx-trigger="refreshRuns from:body, every 5s"
+    hx-include="#status-filter"
+    hx-swap="innerHTML"
+  >
+    <div class="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center text-sm text-slate-400">
+      Enter a tenant <code>sk_live_*</code> API key above and click <strong>Load Tenant Telemetry</strong> to inspect runs, p50/p95 latencies, token costs, and DLQ replay controls.
+    </div>
+  </section>
+</div>
+
+<script>
+  const keyInput = document.getElementById("api-key-input");
+  const connectBtn = document.getElementById("connect-btn");
+  const statusSelect = document.getElementById("status-filter");
+  const authHint = document.getElementById("auth-hint");
+
+  const savedKey = sessionStorage.getItem("ese_api_key");
+  if (savedKey) {
+    keyInput.value = savedKey;
+  }
+
+  document.body.addEventListener("htmx:configRequest", (evt) => {
+    const token = (keyInput.value || sessionStorage.getItem("ese_api_key") || "").trim();
+    if (!token) {
+      evt.preventDefault();
+      return;
+    }
+    evt.detail.headers["Authorization"] = "Bearer " + token;
+  });
+
+  document.body.addEventListener("htmx:responseError", (evt) => {
+    if (evt.detail.xhr && evt.detail.xhr.status === 401) {
+      authHint.innerHTML = '<span class="text-rose-400">401 Unauthorized: verify your Bearer sk_live_* API key.</span>';
+    }
+  });
+
+  function loadTelemetry() {
+    const token = keyInput.value.trim();
+    if (!token) {
+      authHint.innerHTML = '<span class="text-amber-400">Please enter an sk_live_* API key first.</span>';
+      return;
+    }
+    sessionStorage.setItem("ese_api_key", token);
+    authHint.innerHTML = '<span class="text-emerald-400">Tenant key active in sessionStorage. Auto-refreshing every 5s.</span>';
+    htmx.trigger(document.body, "refreshRuns");
+  }
+
+  connectBtn.addEventListener("click", loadTelemetry);
+  statusSelect.addEventListener("change", loadTelemetry);
+  if (savedKey) {
+    window.addEventListener("load", () => htmx.trigger(document.body, "refreshRuns"));
+  }
+</script>
+{% endblock %}
+{% endif %}

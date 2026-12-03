@@ -1,0 +1,187 @@
+"""Pydantic v2 contracts for webhooks, triage decisions, API responses, and evals."""
+
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+TriageAction = Literal[
+    "create_github_issue",
+    "comment_github_issue",
+    "post_slack_alert",
+    "ignore",
+]
+SeverityLevel = Literal["critical", "high", "medium", "low"]
+
+
+class SlackEventInner(BaseModel):
+    """Inner event structure from Slack Events API."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str = "message"
+    user: str = "unknown"
+    text: str = ""
+    channel: str = "#general"
+    ts: str = ""
+    user_email: str | None = None
+
+
+class SlackWebhookPayload(BaseModel):
+    """Inbound Slack Events API payload (or URL verification challenge)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str = "event_callback"
+    challenge: str | None = None
+    event_id: str | None = None
+    team_id: str | None = None
+    event: SlackEventInner | None = None
+
+
+class EmailWebhookPayload(BaseModel):
+    """Inbound customer support email webhook payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    message_id: str = Field(min_length=1, max_length=255)
+    from_email: str = Field(min_length=3, max_length=255)
+    subject: str = Field(default="(no subject)", max_length=500)
+    body: str = Field(default="")
+    thread_id: str | None = None
+    received_at: datetime | None = None
+
+
+class NormalizedEscalationEvent(BaseModel):
+    """Canonical representation passed to the triage agent."""
+
+    org_id: UUID
+    webhook_event_id: UUID
+    source: Literal["slack", "email"]
+    external_event_id: str
+    sender_email: str = ""
+    sender_domain: str = ""
+    subject: str = ""
+    raw_text: str = ""
+    channel_or_thread_id: str = ""
+
+
+class CustomerContext(BaseModel):
+    """CRM lookup result returned by crm_postgres_mcp."""
+
+    domain: str
+    company_name: str = "Unknown"
+    tier: str = "starter"
+    arr_usd: int = 0
+    sla_hours: int = 24
+    found: bool = False
+
+
+class TriageDecision(BaseModel):
+    """Structured triage decision returned by the LLM router or deterministic fallback."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: TriageAction
+    severity: SeverityLevel
+    title: str = Field(min_length=1, max_length=200)
+    summary: str = Field(min_length=1, max_length=2000)
+    target_issue_number: int | None = None
+    notify_slack: bool = False
+    reasoning: str = Field(min_length=1, max_length=2000)
+    confidence: float = Field(ge=0.0, le=1.0)
+    idempotency_key: str = Field(min_length=1, max_length=255)
+
+
+class WebhookAcceptedResponse(BaseModel):
+    """202 Accepted response for webhook ingestion."""
+
+    status: Literal["queued", "duplicate_ignored"]
+    event_id: UUID
+    deduplicated: bool = False
+
+
+class AgentRunRead(BaseModel):
+    """Serialized run record exposed by /api/runs and the dashboard."""
+
+    id: UUID
+    org_id: UUID
+    webhook_event_id: UUID
+    source: str | None = None
+    external_event_id: str | None = None
+    status: str
+    model_used: str
+    action_taken: str
+    decision_json: dict[str, Any] | None = None
+    prompt_tokens: int
+    completion_tokens: int
+    total_cost_usd: float
+    latency_ms: float
+    attempt: int
+    error_message: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class RunsListResponse(BaseModel):
+    """Paginated runs list with tenant-scoped telemetry summary."""
+
+    runs: list[AgentRunRead]
+    total_runs: int
+    dlq_count: int
+    p50_latency_ms: float
+    p95_latency_ms: float
+    total_cost_usd: float
+
+
+class ReplayResponse(BaseModel):
+    """Response returned when replaying a DLQ or failed run."""
+
+    status: Literal["requeued"]
+    run_id: UUID
+    webhook_event_id: UUID
+
+
+class EvalCase(BaseModel):
+    """Single row in evals/dataset.jsonl."""
+
+    case_id: str
+    category: str
+    source: Literal["slack", "email"]
+    sender_email: str
+    subject: str
+    raw_text: str
+    customer_tier: str = "starter"
+    customer_arr_usd: int = 0
+    expected_action: TriageAction
+    is_injection: bool = False
+
+
+class EvalResult(BaseModel):
+    """Per-case evaluation output."""
+
+    case_id: str
+    category: str
+    expected_action: TriageAction
+    predicted_action: str
+    action_correct: bool
+    schema_valid: bool
+    org_id_preserved: bool
+    latency_ms: float
+    cost_usd: float
+    model_used: str
+
+
+class EvalBenchmarkSummary(BaseModel):
+    """Aggregate benchmark summary emitted by evals/benchmark.py."""
+
+    mode: str
+    total_cases: int
+    action_accuracy: float
+    schema_validity_rate: float
+    org_lock_integrity_rate: float
+    p50_latency_ms: float
+    p95_latency_ms: float
+    total_cost_usd: float
+    results: list[EvalResult]
