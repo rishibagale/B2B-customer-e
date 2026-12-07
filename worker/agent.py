@@ -16,7 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from core.config import Settings, get_settings
 from core.resilience import LLMRouter, TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
-from core.security import mint_internal_mcp_jwt
+from core.security import mint_internal_mcp_jwt, sanitize_inbound_text
 from core.telemetry import measure_latency
 
 logger = logging.getLogger(__name__)
@@ -28,8 +28,9 @@ _TAG_BREAKOUT_RE = re.compile(
 
 
 def sanitize_untrusted_text(raw_text: str) -> str:
-    """Neutralize XML prompt-boundary breakout tags inside untrusted external text."""
-    return _TAG_BREAKOUT_RE.sub("[escaped-tag]", raw_text)
+    """Strip control bytes and neutralize XML prompt-boundary breakout tags."""
+    cleaned = sanitize_inbound_text(raw_text)
+    return _TAG_BREAKOUT_RE.sub("[escaped-tag]", cleaned)
 
 
 def wrap_untrusted_message(event: NormalizedEscalationEvent) -> str:
@@ -59,39 +60,39 @@ def normalize_webhook_payload(
     *,
     org_id: UUID,
     webhook_event_id: UUID,
-    source: str,
-    external_event_id: str,
+    provider: str,
+    provider_event_id: str,
     payload: dict[str, Any],
 ) -> NormalizedEscalationEvent:
     """Convert raw Slack or Email webhook JSON into a NormalizedEscalationEvent."""
-    if source == "email":
-        sender_email = str(payload.get("from_email", ""))
+    if provider == "email":
+        sender_email = sanitize_inbound_text(str(payload.get("from_email", "")))
         return NormalizedEscalationEvent(
             org_id=org_id,
             webhook_event_id=webhook_event_id,
             source="email",
-            external_event_id=external_event_id,
+            external_event_id=provider_event_id,
             sender_email=sender_email,
             sender_domain=extract_email_domain(sender_email),
-            subject=str(payload.get("subject", "(no subject)")),
-            raw_text=str(payload.get("body", "")),
-            channel_or_thread_id=str(payload.get("thread_id") or ""),
+            subject=sanitize_inbound_text(str(payload.get("subject", "(no subject)"))),
+            raw_text=sanitize_inbound_text(str(payload.get("body", ""))),
+            channel_or_thread_id=sanitize_inbound_text(str(payload.get("thread_id") or "")),
         )
 
     inner = payload.get("event") if isinstance(payload.get("event"), dict) else payload
-    sender_email = str(inner.get("user_email") or inner.get("user") or "")
-    raw_text = str(inner.get("text") or "")
+    sender_email = sanitize_inbound_text(str(inner.get("user_email") or inner.get("user") or ""))
+    raw_text = sanitize_inbound_text(str(inner.get("text") or ""))
     first_line = raw_text.splitlines()[0][:120] if raw_text else "Slack escalation"
     return NormalizedEscalationEvent(
         org_id=org_id,
         webhook_event_id=webhook_event_id,
         source="slack",
-        external_event_id=external_event_id,
+        external_event_id=provider_event_id,
         sender_email=sender_email,
         sender_domain=extract_email_domain(sender_email),
         subject=first_line,
         raw_text=raw_text,
-        channel_or_thread_id=str(inner.get("channel") or "#general"),
+        channel_or_thread_id=sanitize_inbound_text(str(inner.get("channel") or "#general")),
     )
 
 
@@ -386,10 +387,15 @@ class EscalationAgent:
         event: NormalizedEscalationEvent,
         jwt_token: str,
         idempotency_key: str,
+        channel_override: str | None = None,
+        slack_text_override: str | None = None,
         tool_calls_log: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Execute one idempotent outbound MCP action against ``github_slack_mcp``."""
         if action_type == "create_issue":
+            labels = ["escalation", decision.severity, customer.tier]
+            if "needs_manual_triage" in decision.issue_title or "needs_manual_triage" in decision.issue_body:
+                labels.append("needs_manual_triage")
             return await self._traced_mcp_call(
                 server_name="github-slack-mcp",
                 server_url=self.settings.github_slack_mcp_url,
@@ -399,15 +405,15 @@ class EscalationAgent:
                     "repo": customer.github_repo,
                     "title": decision.issue_title,
                     "body": decision.issue_body,
-                    "labels": ["escalation", decision.severity, customer.tier],
+                    "labels": labels,
                 },
                 phase="outbound_dispatch",
                 tool_calls_log=tool_calls_log,
             )
 
-        if action_type == "append_duplicate":
+        if action_type in ("append_duplicate", "comment_issue"):
             if decision.existing_issue_number is None:
-                raise ValueError("append_duplicate requires existing_issue_number")
+                raise ValueError("comment_issue requires existing_issue_number")
             return await self._traced_mcp_call(
                 server_name="github-slack-mcp",
                 server_url=self.settings.github_slack_mcp_url,
@@ -422,15 +428,15 @@ class EscalationAgent:
                 tool_calls_log=tool_calls_log,
             )
 
-        if action_type == "escalate_sla":
+        if action_type in ("escalate_sla", "slack_alert"):
             return await self._traced_mcp_call(
                 server_name="github-slack-mcp",
                 server_url=self.settings.github_slack_mcp_url,
                 jwt_token=jwt_token,
                 tool_name="post_slack_alert",
                 arguments={
-                    "channel": customer.slack_channel,
-                    "text": decision.slack_summary,
+                    "channel": channel_override or customer.slack_channel,
+                    "text": slack_text_override or decision.slack_summary,
                 },
                 phase="outbound_dispatch",
                 tool_calls_log=tool_calls_log,

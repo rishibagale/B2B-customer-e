@@ -1,4 +1,4 @@
-"""Tenacity 429/5xx HTTP resilience, multi-tier LLM tool-calling router, and deterministic fallback."""
+"""Tenacity 429/5xx HTTP resilience, 3-tier LLM fallback chain with schema repair, and heuristics."""
 
 import asyncio
 import hashlib
@@ -25,6 +25,8 @@ from core.telemetry import calculate_token_cost, measure_latency
 logger = logging.getLogger(__name__)
 
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 _OPENAI_READ_TOOLS: list[dict[str, Any]] = [
     {
@@ -85,7 +87,7 @@ _ANTHROPIC_READ_TOOLS: list[dict[str, Any]] = [
 
 
 class RetryableUpstreamError(Exception):
-    """Raised on HTTP 429, 5xx, or transient transport errors."""
+    """Raised on HTTP 429, 502/503/504, or transient transport errors."""
 
     def __init__(
         self,
@@ -100,7 +102,7 @@ class RetryableUpstreamError(Exception):
 
 
 class NonRetryableUpstreamError(Exception):
-    """Raised on non-retryable 4xx upstream responses."""
+    """Raised on fail-fast HTTP responses (400, 401, 403, 404, 500)."""
 
     def __init__(self, message: str, *, status_code: int) -> None:
         super().__init__(message)
@@ -118,9 +120,9 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 class _RetryAfterOrExponentialWait:
-    """Tenacity wait strategy honoring numeric ``Retry-After`` on 429 before exponential jitter."""
+    """Tenacity wait strategy honoring numeric ``Retry-After`` (<=30s) before exponential jitter."""
 
-    def __init__(self, initial: float = 0.25, max_wait: float = 10.0) -> None:
+    def __init__(self, initial: float = 1.0, max_wait: float = 30.0) -> None:
         self._fallback = wait_exponential_jitter(multiplier=initial, max=max_wait)
         self._max_wait = max_wait
 
@@ -136,13 +138,16 @@ async def request_with_retry(
     method: str,
     url: str,
     *,
-    max_attempts: int = 3,
-    base_wait: float = 0.25,
-    max_wait: float = 10.0,
+    max_attempts: int = 4,
+    base_wait: float = 1.0,
+    max_wait: float = 30.0,
     sleep: Any = asyncio.sleep,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Execute an HTTP request with Tenacity 429 ``Retry-After`` and 5xx backoff."""
+    """Execute HTTP request with Tenacity 429 ``Retry-After`` and 502/503/504 backoff.
+
+    Fails fast without retrying on 400, 401, 403, 404 (and non-transient 4xx/500).
+    """
     retrying = AsyncRetrying(
         stop=stop_after_attempt(max_attempts),
         wait=_RetryAfterOrExponentialWait(initial=base_wait, max_wait=max_wait),
@@ -163,14 +168,14 @@ async def request_with_retry(
                     status_code=429,
                     retry_after_seconds=retry_after,
                 )
-            if response.status_code >= 500:
+            if response.status_code in _RETRYABLE_STATUS_CODES:
                 raise RetryableUpstreamError(
-                    f"Server error ({response.status_code}) from {url}",
+                    f"Transient server error ({response.status_code}) from {url}",
                     status_code=response.status_code,
                 )
             if response.status_code >= 400:
                 raise NonRetryableUpstreamError(
-                    f"Client error ({response.status_code}) from {url}: {response.text[:300]}",
+                    f"Non-retryable error ({response.status_code}) from {url}: {response.text[:300]}",
                     status_code=response.status_code,
                 )
             return response
@@ -214,8 +219,8 @@ def build_triage_prompts(
     issues_json = json.dumps(existing_issues or [], ensure_ascii=True)
     history_json = json.dumps(recent_escalations or [], ensure_ascii=True)
     user_prompt = (
-        f"Source: {event.source}\n"
-        f"External Event ID: {event.external_event_id}\n"
+        f"Provider: {event.source}\n"
+        f"Provider Event ID: {event.external_event_id}\n"
         f"Sender Domain: {event.sender_domain or 'unknown'}\n"
         f"Preloaded Customer Context: company={customer.company_name}, tier={customer.tier}, "
         f"arr_usd={customer.arr_usd}, sla_minutes={customer.sla_minutes}, "
@@ -228,11 +233,73 @@ def build_triage_prompts(
 
 
 def deterministic_idempotency_key(event: NormalizedEscalationEvent) -> str:
-    """Create a stable tenant-scoped idempotency key for an inbound escalation."""
+    """Create a stable tenant-scoped base idempotency key for an inbound escalation."""
     digest = hashlib.sha256(
         f"{event.org_id}:{event.source}:{event.external_event_id}".encode()
     ).hexdigest()[:24]
     return f"{event.source}:{digest}"
+
+
+def deterministic_fallback_triage(
+    payload: NormalizedEscalationEvent | dict[str, Any],
+    customer_context: CustomerContext,
+) -> TriageDecision:
+    """Deterministic fallback triage executed when both Primary and Secondary LLMs fail.
+
+    Routes Enterprise tier or outage keywords (``outage``, ``down``, ``500``) to
+    ``escalate_sla`` + ``sev1_critical``, and all other cases to ``create_issue`` with
+    ``sev2_high`` / ``needs_manual_triage``.
+    """
+    if isinstance(payload, NormalizedEscalationEvent):
+        subject = payload.subject
+        raw_text = payload.raw_text
+        domain = payload.sender_domain or customer_context.domain or None
+        source = payload.source
+    else:
+        subject = str(payload.get("subject") or "")
+        raw_text = str(payload.get("body") or payload.get("text") or "")
+        domain = customer_context.domain or None
+        source = str(payload.get("provider") or "webhook")
+
+    combined = f"{subject}\n{raw_text}".lower()
+    is_enterprise = customer_context.tier.lower() == "enterprise" or customer_context.arr_usd >= 100000
+    outage_keywords = ("outage", "down", "500", "502", "503", "sev1", "sso")
+
+    if is_enterprise or any(kw in combined for kw in outage_keywords):
+        return TriageDecision(
+            action="escalate_sla",
+            severity="sev1_critical",
+            customer_domain=domain,
+            existing_issue_number=None,
+            issue_title=f"[SLA Escalation - Fallback] {subject[:110] or 'Critical escalation'}",
+            issue_body=(
+                f"Fallback triage activated for {customer_context.company_name} "
+                f"(tier={customer_context.tier}, SLA={customer_context.sla_minutes}m, source={source}).\n\n"
+                f"{raw_text[:1500]}"
+            ),
+            slack_summary=(
+                f"[sev1_critical][FALLBACK] {customer_context.company_name} "
+                f"({customer_context.tier}, SLA {customer_context.sla_minutes}m): {subject[:140]}"
+            ),
+            reasoning="Deterministic fallback triggered: Enterprise SLA or critical outage signal.",
+        )
+
+    return TriageDecision(
+        action="create_issue",
+        severity="sev2_high",
+        customer_domain=domain,
+        existing_issue_number=None,
+        issue_title=f"[needs_manual_triage] {subject[:110] or 'Customer escalation'}",
+        issue_body=(
+            f"needs_manual_triage: Automated LLM triage unavailable.\n"
+            f"Customer: {customer_context.company_name} (tier={customer_context.tier}, "
+            f"SLA={customer_context.sla_minutes}m, source={source})\n\n{raw_text[:1500]}"
+        ),
+        slack_summary=(
+            f"[sev2_high][needs_manual_triage] {customer_context.company_name}: {subject[:140]}"
+        ),
+        reasoning="Deterministic fallback triggered: routed to manual triage queue (sev2_high).",
+    )
 
 
 def rule_based_triage(
@@ -240,7 +307,7 @@ def rule_based_triage(
     customer: CustomerContext,
     existing_issues: list[dict[str, Any]] | None = None,
 ) -> TriageDecision:
-    """Deterministic zero-dependency triage engine used when all LLM tiers fail or are unset."""
+    """Offline evaluation rule engine classifying issues, duplicates, SLA alerts, and noise."""
     combined = f"{event.subject}\n{event.raw_text}".lower()
     domain = event.sender_domain or customer.domain or None
     is_enterprise = customer.tier.lower() == "enterprise" or customer.arr_usd >= 100000
@@ -315,7 +382,11 @@ def rule_based_triage(
                 for tok in ("sso", "outage", "429", "webhook", "timeout", "500")
                 if tok in combined
             ):
-                sev = "sev1_critical" if is_enterprise and any(m in combined for m in critical_markers) else "sev2_high"
+                sev = (
+                    "sev1_critical"
+                    if is_enterprise and any(m in combined for m in critical_markers)
+                    else "sev2_high"
+                )
                 return TriageDecision(
                     action="append_duplicate",
                     severity=sev,
@@ -387,28 +458,7 @@ def rule_based_triage(
             reasoning="Commercial/SLA escalation markers matched; alerting Slack channel.",
         )
 
-    if is_enterprise:
-        return TriageDecision(
-            action="escalate_sla",
-            severity="sev2_high",
-            customer_domain=domain,
-            existing_issue_number=None,
-            issue_title=f"[Enterprise] {event.subject[:120] or 'Customer inquiry'}",
-            issue_body=f"Enterprise inquiry from {customer.company_name}:\n\n{event.raw_text[:1500]}",
-            slack_summary=f"[sev2_high] Enterprise message from {customer.company_name}: {event.subject[:140]}",
-            reasoning="Enterprise customer SLA requires Slack visibility.",
-        )
-
-    return TriageDecision(
-        action="ignore_noise",
-        severity="none",
-        customer_domain=domain,
-        existing_issue_number=None,
-        issue_title="Non-escalation message",
-        issue_body="Unclassified non-critical message.",
-        slack_summary="Ignored non-critical message.",
-        reasoning="No escalation or bug signals matched.",
-    )
+    return deterministic_fallback_triage(event, customer)
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -419,7 +469,7 @@ def _strip_json_fences(raw_text: str) -> str:
 
 
 class LLMRouter:
-    """Resilient multi-tier LLM router with MCP tool-calling loop and deterministic fallback."""
+    """Resilient 3-tier LLM router: Primary (12s + schema repair) -> Secondary -> Deterministic Fallback."""
 
     def __init__(
         self,
@@ -453,11 +503,12 @@ class LLMRouter:
         ]
         total_prompt = 0
         total_completion = 0
+        repaired_once = False
 
         client = self._http_client or httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds)
         owns_client = self._http_client is None
         try:
-            for _ in range(4):
+            for _ in range(5):
                 payload: dict[str, Any] = {
                     "model": model,
                     "temperature": 0.0,
@@ -473,7 +524,10 @@ class LLMRouter:
                     endpoint,
                     headers=headers,
                     json=payload,
+                    timeout=self.settings.llm_timeout_seconds,
                     max_attempts=self.settings.llm_max_attempts,
+                    base_wait=0.25,
+                    max_wait=10.0,
                     sleep=self._sleep,
                 )
                 data = resp.json()
@@ -498,11 +552,27 @@ class LLMRouter:
                         )
                     continue
 
-                content = _strip_json_fences(str(msg.get("content") or ""))
-                decision = TriageDecision.model_validate_json(content)
-                return decision, total_prompt, total_completion
+                raw_content = str(msg.get("content") or "")
+                content = _strip_json_fences(raw_content)
+                try:
+                    decision = TriageDecision.model_validate_json(content)
+                    return decision, total_prompt, total_completion
+                except ValidationError as exc:
+                    if repaired_once:
+                        raise
+                    repaired_once = True
+                    messages.append({"role": "assistant", "content": raw_content})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your JSON output failed TriageDecision validation: {exc}. "
+                                "Return ONLY valid JSON matching all required TriageDecision fields."
+                            ),
+                        }
+                    )
 
-            raise ValueError("LLM exceeded maximum tool-calling rounds")
+            raise ValueError("LLM exceeded maximum tool-calling/repair rounds")
         finally:
             if owns_client:
                 await client.aclose()
@@ -525,11 +595,12 @@ class LLMRouter:
         messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
         total_prompt = 0
         total_completion = 0
+        repaired_once = False
 
         client = self._http_client or httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds)
         owns_client = self._http_client is None
         try:
-            for _ in range(4):
+            for _ in range(5):
                 payload: dict[str, Any] = {
                     "model": model,
                     "max_tokens": 800,
@@ -546,7 +617,10 @@ class LLMRouter:
                     endpoint,
                     headers=headers,
                     json=payload,
+                    timeout=self.settings.llm_timeout_seconds,
                     max_attempts=self.settings.llm_max_attempts,
+                    base_wait=0.25,
+                    max_wait=10.0,
                     sleep=self._sleep,
                 )
                 data = resp.json()
@@ -571,13 +645,29 @@ class LLMRouter:
                     messages.append({"role": "user", "content": tool_results})
                     continue
 
-                content = _strip_json_fences(
-                    "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                raw_content = "".join(
+                    b.get("text", "") for b in blocks if b.get("type") == "text"
                 )
-                decision = TriageDecision.model_validate_json(content)
-                return decision, total_prompt, total_completion
+                content = _strip_json_fences(raw_content)
+                try:
+                    decision = TriageDecision.model_validate_json(content)
+                    return decision, total_prompt, total_completion
+                except ValidationError as exc:
+                    if repaired_once:
+                        raise
+                    repaired_once = True
+                    messages.append({"role": "assistant", "content": blocks})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Your JSON output failed TriageDecision validation: {exc}. "
+                                "Return ONLY valid JSON matching all required TriageDecision fields."
+                            ),
+                        }
+                    )
 
-            raise ValueError("Anthropic exceeded maximum tool-calling rounds")
+            raise ValueError("Anthropic exceeded maximum tool-calling/repair rounds")
         finally:
             if owns_client:
                 await client.aclose()
@@ -591,7 +681,7 @@ class LLMRouter:
         recent_escalations: list[dict[str, Any]] | None = None,
         tool_executor: ToolExecutor | None = None,
     ) -> TriageOutcome:
-        """Route triage through Primary -> Secondary -> Local LLM -> Rule-Based Fallback."""
+        """Route triage through Primary -> Secondary -> Local -> Deterministic Fallback."""
         system_prompt, user_prompt = build_triage_prompts(
             event,
             customer,
@@ -692,12 +782,14 @@ class LLMRouter:
                     KeyError,
                     IndexError,
                 ) as exc:
-                    logger.warning("Local OpenAI-compatible tier failed, using rule fallback: %s", exc)
+                    logger.warning(
+                        "Local OpenAI-compatible tier failed, using deterministic fallback: %s", exc
+                    )
 
-            decision = rule_based_triage(event, customer, existing_issues)
+            decision = deterministic_fallback_triage(event, customer)
             return TriageOutcome(
                 decision=decision,
-                model_used="rule-based-fallback",
+                model_used="deterministic-fallback",
                 prompt_tokens=0,
                 completion_tokens=0,
                 cost_usd=0.0,

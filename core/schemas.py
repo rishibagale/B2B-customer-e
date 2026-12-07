@@ -109,19 +109,20 @@ class AgentRunRead(BaseModel):
     id: UUID
     org_id: UUID
     webhook_event_id: UUID
-    source: str | None = None
-    external_event_id: str | None = None
+    provider: str | None = None
+    provider_event_id: str | None = None
     status: str
     model_used: str
     action_taken: str
     decision_json: dict[str, Any] | None = None
     mcp_tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    fallback_used: bool = False
     prompt_tokens: int
     completion_tokens: int
     total_cost_usd: float
     latency_ms: float
-    attempt: int
-    error_message: str | None = None
+    attempt_count: int
+    last_error: str | None = None
     created_at: datetime
     completed_at: datetime | None = None
 
@@ -138,11 +139,11 @@ class RunsListResponse(BaseModel):
 
 
 class ReplayResponse(BaseModel):
-    """Response returned when replaying a DLQ or failed run."""
+    """Response returned when replaying a DLQ or failed/fallback run."""
 
-    status: Literal["requeued"]
+    status: Literal["queued"]
     run_id: UUID
-    webhook_event_id: UUID
+    event_id: UUID
 
 
 class EvalCase(BaseModel):

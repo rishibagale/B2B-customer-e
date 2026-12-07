@@ -67,7 +67,9 @@ async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
                 built_req.method,
                 str(built_req.url),
                 headers=headers,
-                max_attempts=3,
+                max_attempts=settings.http_max_attempts,
+                base_wait=1.0,
+                max_wait=30.0,
             )
             items = resp.json().get("items", [])
             return {
@@ -94,7 +96,7 @@ async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
             .where(
                 OutboundAction.org_id == org_id,
                 OutboundAction.action_type == "create_issue",
-                OutboundAction.status == "succeeded",
+                OutboundAction.status == "completed",
             )
             .order_by(desc(OutboundAction.created_at))
             .limit(25)
@@ -156,7 +158,9 @@ async def create_github_issue(
                 str(built_req.url),
                 headers=headers,
                 json=json_payload,
-                max_attempts=3,
+                max_attempts=settings.http_max_attempts,
+                base_wait=1.0,
+                max_wait=30.0,
             )
             data = resp.json()
             return {
@@ -218,7 +222,9 @@ async def comment_github_issue(repo: str, issue_number: int, body: str) -> dict[
                 str(built_req.url),
                 headers=headers,
                 json=json_payload,
-                max_attempts=3,
+                max_attempts=settings.http_max_attempts,
+                base_wait=1.0,
+                max_wait=30.0,
             )
             data = resp.json()
             return {
@@ -281,7 +287,9 @@ async def post_slack_alert(channel: str, text: str) -> dict[str, Any]:
                 str(built_req.url),
                 headers=headers,
                 json=json_payload,
-                max_attempts=3,
+                max_attempts=settings.http_max_attempts,
+                base_wait=1.0,
+                max_wait=30.0,
             )
             data = resp.json()
             return {

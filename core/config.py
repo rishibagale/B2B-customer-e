@@ -32,13 +32,14 @@ class Settings(BaseSettings):
     # Redis & Queue
     redis_url: str = Field(default="redis://localhost:6379/0")
 
-    # Security & Webhook Signing
+    # Security & Webhook Ingress Hardening
     jwt_secret: str = Field(default="dev-change-me-32-byte-internal-mcp-jwt-secret")
     jwt_algorithm: str = Field(default="HS256")
     jwt_ttl_seconds: int = Field(default=300, ge=30, le=3600)
     slack_signing_secret: str = Field(default="dev-slack-signing-secret")
     email_webhook_secret: str = Field(default="dev-email-webhook-secret")
     hmac_tolerance_seconds: int = Field(default=300, ge=0)
+    max_webhook_bytes: int = Field(default=262_144, ge=1024)
 
     # LLM Router & Alternates
     llm_provider_mode: Literal[
@@ -51,8 +52,9 @@ class Settings(BaseSettings):
     secondary_llm_model: str = Field(default="claude-3-5-sonnet-latest")
     local_llm_base_url: str = Field(default="")
     local_llm_model: str = Field(default="llama3.1:8b")
-    llm_timeout_seconds: float = Field(default=20.0, gt=0)
-    llm_max_attempts: int = Field(default=3, ge=1, le=10)
+    llm_timeout_seconds: float = Field(default=12.0, gt=0)
+    llm_max_attempts: int = Field(default=2, ge=1, le=10)
+    http_max_attempts: int = Field(default=4, ge=1, le=10)
 
     # Streamable HTTP MCP Endpoints
     crm_mcp_url: str = Field(default="http://localhost:8001/mcp")
@@ -65,11 +67,12 @@ class Settings(BaseSettings):
     github_default_repo: str = Field(default="acme-org/support-escalations")
     slack_bot_token: str = Field(default="")
     slack_default_channel: str = Field(default="#escalations")
+    fallback_slack_channel: str = Field(default="#triage-fallback")
     fallback_alert_webhook_url: str = Field(default="")
 
-    # Worker Retry / DLQ Policy
+    # Worker Retry / DLQ Policy (10s, 30s, 90s)
     worker_max_tries: int = Field(default=3, ge=1, le=10)
-    worker_base_backoff_seconds: float = Field(default=2.0, gt=0)
+    worker_retry_delays_seconds: tuple[int, ...] = Field(default=(10, 30, 90))
 
     def arq_redis_settings(self) -> RedisSettings:
         """Parse ``redis_url`` into an ``arq.connections.RedisSettings`` instance."""

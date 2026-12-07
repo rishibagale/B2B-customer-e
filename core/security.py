@@ -2,14 +2,44 @@
 
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 import jwt
 
 API_KEY_PREFIX = "sk_live_"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SECRET_TOKEN_RE = re.compile(r"(Bearer\s+|sk_live_|sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|xoxb-[A-Za-z0-9-]+)[A-Za-z0-9_.-]*")
+
+
+def sanitize_inbound_text(value: str) -> str:
+    """Strip null bytes and non-whitespace ASCII control characters from inbound strings."""
+    return _CONTROL_CHAR_RE.sub("", value)
+
+
+def sanitize_payload_tree(obj: Any) -> Any:
+    """Recursively strip null and control bytes across decoded webhook JSON payloads."""
+    if isinstance(obj, str):
+        return sanitize_inbound_text(obj)
+    if isinstance(obj, list):
+        return [sanitize_payload_tree(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (sanitize_inbound_text(k) if isinstance(k, str) else k): sanitize_payload_tree(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def sanitize_error_message(message: str, max_length: int = 1500) -> str:
+    """Strip control bytes and redact bearer/API tokens before persisting ``last_error``."""
+    cleaned = sanitize_inbound_text(message)
+    redacted = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    return redacted[:max_length]
 
 
 @dataclass(frozen=True)

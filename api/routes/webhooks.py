@@ -14,19 +14,47 @@ from core.config import get_settings
 from core.database import dialect_insert, tenant_session
 from core.models import WebhookEvent
 from core.schemas import EmailWebhookPayload, SlackWebhookPayload, WebhookAcceptedResponse
-from core.security import verify_email_hmac_signature, verify_slack_signature
+from core.security import sanitize_payload_tree, verify_email_hmac_signature, verify_slack_signature
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+_STATUS_PAYLOAD_TOO_LARGE = 413
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request body while strictly enforcing the max payload size."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(
+                    status_code=_STATUS_PAYLOAD_TOO_LARGE,
+                    detail=f"Webhook payload exceeds maximum size of {max_bytes} bytes",
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=_STATUS_PAYLOAD_TOO_LARGE,
+                detail=f"Webhook payload exceeds maximum size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def _persist_and_enqueue(
     *,
     tenant: TenantContext,
     arq_pool: Any,
-    source: Literal["slack", "email"],
-    external_event_id: str,
+    provider: Literal["slack", "email"],
+    provider_event_id: str,
     payload: dict[str, Any],
 ) -> WebhookAcceptedResponse:
     """Atomically deduplicate inbound webhook events and enqueue arq job once."""
@@ -39,14 +67,15 @@ async def _persist_and_enqueue(
             .values(
                 id=uuid4(),
                 org_id=tenant.org_id,
-                source=source,
-                external_event_id=external_event_id,
+                provider=provider,
+                provider_event_id=provider_event_id,
                 payload=payload,
                 signature_verified=True,
                 status="queued",
+                attempt_count=0,
             )
             .on_conflict_do_nothing(
-                index_elements=["org_id", "source", "external_event_id"]
+                index_elements=["org_id", "provider", "provider_event_id"]
             )
             .returning(WebhookEvent.id)
         )
@@ -57,8 +86,8 @@ async def _persist_and_enqueue(
                 await session.execute(
                     select(WebhookEvent.id).where(
                         WebhookEvent.org_id == tenant.org_id,
-                        WebhookEvent.source == source,
-                        WebhookEvent.external_event_id == external_event_id,
+                        WebhookEvent.provider == provider,
+                        WebhookEvent.provider_event_id == provider_event_id,
                     )
                 )
             ).scalar_one()
@@ -97,8 +126,8 @@ async def ingest_slack_webhook(
     x_slack_request_timestamp: Annotated[str | None, Header()] = None,
 ) -> WebhookAcceptedResponse | dict[str, str]:
     """Verify Slack HMAC signature, deduplicate event in DB, enqueue arq job, return 202."""
-    raw_body = await request.body()
     settings = get_settings()
+    raw_body = await _read_bounded_body(request, settings.max_webhook_bytes)
     if not verify_slack_signature(
         secret=settings.slack_signing_secret,
         timestamp_header=x_slack_request_timestamp,
@@ -112,7 +141,7 @@ async def ingest_slack_webhook(
         )
 
     try:
-        raw_json = json.loads(raw_body.decode("utf-8"))
+        raw_json = sanitize_payload_tree(json.loads(raw_body.decode("utf-8")))
         payload = SlackWebhookPayload.model_validate(raw_json)
     except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         raise HTTPException(
@@ -123,8 +152,8 @@ async def ingest_slack_webhook(
     if payload.type == "url_verification" and payload.challenge:
         return {"challenge": payload.challenge}
 
-    external_event_id = payload.event_id or (payload.event.ts if payload.event else None)
-    if not external_event_id:
+    provider_event_id = payload.event_id or (payload.event.ts if payload.event else None)
+    if not provider_event_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Missing Slack event_id or event.ts",
@@ -133,8 +162,8 @@ async def ingest_slack_webhook(
     return await _persist_and_enqueue(
         tenant=tenant,
         arq_pool=arq_pool,
-        source="slack",
-        external_event_id=external_event_id,
+        provider="slack",
+        provider_event_id=provider_event_id,
         payload=raw_json,
     )
 
@@ -152,8 +181,8 @@ async def ingest_email_webhook(
     x_webhook_timestamp: Annotated[str | None, Header()] = None,
 ) -> WebhookAcceptedResponse:
     """Verify Email webhook HMAC signature, deduplicate by message_id, enqueue arq job, return 202."""
-    raw_body = await request.body()
     settings = get_settings()
+    raw_body = await _read_bounded_body(request, settings.max_webhook_bytes)
     if not verify_email_hmac_signature(
         secret=settings.email_webhook_secret,
         timestamp_header=x_webhook_timestamp,
@@ -167,7 +196,7 @@ async def ingest_email_webhook(
         )
 
     try:
-        raw_json = json.loads(raw_body.decode("utf-8"))
+        raw_json = sanitize_payload_tree(json.loads(raw_body.decode("utf-8")))
         payload = EmailWebhookPayload.model_validate(raw_json)
     except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         raise HTTPException(
@@ -178,7 +207,7 @@ async def ingest_email_webhook(
     return await _persist_and_enqueue(
         tenant=tenant,
         arq_pool=arq_pool,
-        source="email",
-        external_event_id=payload.message_id,
+        provider="email",
+        provider_event_id=payload.message_id,
         payload=raw_json,
     )

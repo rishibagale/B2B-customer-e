@@ -1,5 +1,6 @@
 """arq background tasks enforcing outbound_actions idempotency and DLQ state transitions."""
 
+import hashlib
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
@@ -13,32 +14,53 @@ from sqlalchemy import select
 from core.config import get_settings
 from core.database import dialect_insert, tenant_session
 from core.models import AgentRun, OutboundAction, WebhookEvent
-from core.resilience import deterministic_idempotency_key
 from core.schemas import NormalizedEscalationEvent, TriageDecision
+from core.security import sanitize_error_message
 from core.telemetry import measure_latency
 from worker.agent import EscalationAgent, normalize_webhook_payload
 
 logger = logging.getLogger(__name__)
 
 
-async def _claim_and_execute_outbound_action(
+def compute_outbound_idempotency_key(
+    org_id: UUID | str,
+    event_id: UUID | str,
+    action_type: str,
+    target: str,
+) -> str:
+    """Compute SHA-256 outbound idempotency key ``sha256(org_id:event_id:action_type:target)``."""
+    raw = f"{org_id}:{event_id}:{action_type}:{target}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+async def execute_idempotent_action(
     *,
     org_id: UUID,
-    webhook_event_id: UUID,
+    event_id: UUID,
     action_type: str,
-    idempotency_key: str,
+    target: str,
     executor: Callable[[], Awaitable[dict[str, Any]]],
 ) -> tuple[dict[str, Any], bool]:
-    """Claim ``(org_id, idempotency_key)`` in ``outbound_actions`` and execute at most once."""
+    """Execute an external mutation at most once per ``(org_id, idempotency_key)``.
+
+    1. Attempt ``INSERT INTO outbound_actions ... ON CONFLICT (org_id, idempotency_key) DO NOTHING``.
+    2. If a row already exists with ``status == 'completed'``, skip calling ``executor`` and return
+       the cached ``response_payload``.
+    3. On success, mark ``status = 'completed'`` and persist ``response_payload``; on exception,
+       mark ``status = 'failed'`` so a subsequent retry can re-attempt only the failed step.
+    """
+    idempotency_key = compute_outbound_idempotency_key(org_id, event_id, action_type, target)
+
     async with tenant_session(org_id) as session:
         insert_stmt = (
             dialect_insert(session, OutboundAction)
             .values(
                 org_id=org_id,
-                webhook_event_id=webhook_event_id,
+                event_id=event_id,
                 action_type=action_type,
                 idempotency_key=idempotency_key,
-                status="pending",
+                target_ref=target[:255] if target else None,
+                status="in_progress",
             )
             .on_conflict_do_nothing(index_elements=["org_id", "idempotency_key"])
         )
@@ -53,10 +75,10 @@ async def _claim_and_execute_outbound_action(
             )
         ).scalar_one()
 
-        if existing.status == "succeeded":
+        if existing.status == "completed":
             return dict(existing.response_payload or {}), False
 
-        existing.status = "pending"
+        existing.status = "in_progress"
         action_id = existing.id
 
     try:
@@ -78,7 +100,7 @@ async def _claim_and_execute_outbound_action(
         response_payload.get("url")
         or response_payload.get("issue_number")
         or response_payload.get("channel")
-        or ""
+        or target
     )[:255]
 
     async with tenant_session(org_id) as session:
@@ -90,7 +112,7 @@ async def _claim_and_execute_outbound_action(
                 )
             )
         ).scalar_one()
-        row.status = "succeeded"
+        row.status = "completed"
         row.target_ref = target_ref or None
         row.response_payload = response_payload
 
@@ -105,6 +127,7 @@ async def execute_webhook_event(
     agent: EscalationAgent | None = None,
 ) -> dict[str, Any]:
     """Execute one triage attempt for a persisted WebhookEvent with outbound idempotency."""
+    settings = get_settings()
     active_agent = agent or EscalationAgent()
 
     async with tenant_session(org_id) as session:
@@ -118,22 +141,40 @@ async def execute_webhook_event(
         ).scalar_one()
 
         event_row.status = "processing"
-        event_row.attempts = max(event_row.attempts + 1, attempt)
+        event_row.attempt_count = max(event_row.attempt_count + 1, attempt)
         normalized: NormalizedEscalationEvent = normalize_webhook_payload(
             org_id=org_id,
             webhook_event_id=event_row.id,
-            source=event_row.source,
-            external_event_id=event_row.external_event_id,
+            provider=event_row.provider,
+            provider_event_id=event_row.provider_event_id,
             payload=event_row.payload,
         )
 
-        run_row = AgentRun(
-            org_id=org_id,
-            webhook_event_id=event_row.id,
-            status="running",
-            attempt=attempt,
-        )
-        session.add(run_row)
+        queued_run = (
+            await session.execute(
+                select(AgentRun)
+                .where(
+                    AgentRun.org_id == org_id,
+                    AgentRun.webhook_event_id == event_row.id,
+                    AgentRun.status == "queued",
+                )
+                .order_by(AgentRun.attempt_count.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if queued_run is not None:
+            run_row = queued_run
+            run_row.status = "processing"
+            run_row.attempt_count = event_row.attempt_count
+            run_row.last_error = None
+        else:
+            run_row = AgentRun(
+                org_id=org_id,
+                webhook_event_id=event_row.id,
+                status="processing",
+                attempt_count=event_row.attempt_count,
+            )
+            session.add(run_row)
         await session.flush()
         run_id = run_row.id
 
@@ -147,73 +188,141 @@ async def execute_webhook_event(
                 )
             else:
                 outcome, customer, jwt_token = await active_agent.triage(normalized, run_id)
-            decision: TriageDecision = outcome.decision
-            base_idem_key = deterministic_idempotency_key(normalized)
 
+            decision: TriageDecision = outcome.decision
             executed_actions: list[str] = []
             deduplicated_actions: list[str] = []
             dispatch_sig = inspect.signature(active_agent.dispatch_github_or_slack)
 
-            if decision.action != "ignore_noise":
-                async def _run_primary() -> dict[str, Any]:
-                    kwargs: dict[str, Any] = {
-                        "action_type": decision.action,
-                        "decision": decision,
-                        "customer": customer,
-                        "event": normalized,
-                        "jwt_token": jwt_token,
-                        "idempotency_key": base_idem_key,
-                    }
-                    if "tool_calls_log" in dispatch_sig.parameters:
-                        kwargs["tool_calls_log"] = tool_calls_log
-                    return await active_agent.dispatch_github_or_slack(**kwargs)
+            def _dispatch_kwargs(
+                *,
+                dispatch_action: str,
+                idem_key: str,
+                channel_override: str | None = None,
+                slack_text_override: str | None = None,
+            ) -> dict[str, Any]:
+                kwargs: dict[str, Any] = {
+                    "action_type": dispatch_action,
+                    "decision": decision,
+                    "customer": customer,
+                    "event": normalized,
+                    "jwt_token": jwt_token,
+                    "idempotency_key": idem_key,
+                }
+                if "channel_override" in dispatch_sig.parameters and channel_override is not None:
+                    kwargs["channel_override"] = channel_override
+                if "slack_text_override" in dispatch_sig.parameters and slack_text_override is not None:
+                    kwargs["slack_text_override"] = slack_text_override
+                if "tool_calls_log" in dispatch_sig.parameters:
+                    kwargs["tool_calls_log"] = tool_calls_log
+                return kwargs
 
-                _, ran_now = await _claim_and_execute_outbound_action(
+            # Map TriageDecision.action -> outbound_actions.action_type + target
+            if decision.action == "create_issue":
+                primary_action_type = "create_issue"
+                primary_target = customer.github_repo
+            elif decision.action == "append_duplicate":
+                primary_action_type = "comment_issue"
+                primary_target = f"{customer.github_repo}#{decision.existing_issue_number}"
+            elif decision.action == "escalate_sla":
+                primary_action_type = "slack_alert"
+                primary_target = customer.slack_channel
+            else:
+                primary_action_type = ""
+                primary_target = ""
+
+            if primary_action_type:
+                primary_idem = compute_outbound_idempotency_key(
+                    org_id, webhook_event_id, primary_action_type, primary_target
+                )
+
+                async def _run_primary() -> dict[str, Any]:
+                    return await active_agent.dispatch_github_or_slack(
+                        **_dispatch_kwargs(
+                            dispatch_action=decision.action,
+                            idem_key=primary_idem,
+                        )
+                    )
+
+                _, ran_now = await execute_idempotent_action(
                     org_id=org_id,
-                    webhook_event_id=webhook_event_id,
-                    action_type=decision.action,
-                    idempotency_key=base_idem_key,
+                    event_id=webhook_event_id,
+                    action_type=primary_action_type,
+                    target=primary_target,
                     executor=_run_primary,
                 )
                 if ran_now:
-                    executed_actions.append(decision.action)
+                    executed_actions.append(primary_action_type)
                 else:
-                    deduplicated_actions.append(decision.action)
+                    deduplicated_actions.append(primary_action_type)
 
+            # Auto-post Slack alert whenever tier == "enterprise" or severity == "sev1_critical"
             should_alert_slack = (
-                decision.action != "ignore_noise"
-                and decision.action != "escalate_sla"
+                decision.action not in ("ignore_noise", "escalate_sla")
                 and (customer.tier == "enterprise" or decision.severity == "sev1_critical")
             )
             if should_alert_slack:
-                slack_key = f"{base_idem_key}:slack_alert"
+                slack_target = customer.slack_channel
+                slack_idem = compute_outbound_idempotency_key(
+                    org_id, webhook_event_id, "slack_alert", slack_target
+                )
 
                 async def _run_slack() -> dict[str, Any]:
-                    kwargs: dict[str, Any] = {
-                        "action_type": "escalate_sla",
-                        "decision": decision,
-                        "customer": customer,
-                        "event": normalized,
-                        "jwt_token": jwt_token,
-                        "idempotency_key": slack_key,
-                    }
-                    if "tool_calls_log" in dispatch_sig.parameters:
-                        kwargs["tool_calls_log"] = tool_calls_log
-                    return await active_agent.dispatch_github_or_slack(**kwargs)
+                    return await active_agent.dispatch_github_or_slack(
+                        **_dispatch_kwargs(
+                            dispatch_action="escalate_sla",
+                            idem_key=slack_idem,
+                            channel_override=slack_target,
+                        )
+                    )
 
-                _, ran_slack = await _claim_and_execute_outbound_action(
+                _, ran_slack = await execute_idempotent_action(
                     org_id=org_id,
-                    webhook_event_id=webhook_event_id,
-                    action_type="post_slack_alert",
-                    idempotency_key=slack_key,
+                    event_id=webhook_event_id,
+                    action_type="slack_alert",
+                    target=slack_target,
                     executor=_run_slack,
                 )
                 if ran_slack:
-                    executed_actions.append("post_slack_alert")
+                    executed_actions.append("slack_alert")
                 else:
-                    deduplicated_actions.append("post_slack_alert")
+                    deduplicated_actions.append("slack_alert")
 
-        final_status = "fallback" if outcome.used_fallback else "completed"
+            # Post warning to #triage-fallback whenever deterministic fallback was used
+            if outcome.used_fallback:
+                fallback_channel = settings.fallback_slack_channel
+                fallback_idem = compute_outbound_idempotency_key(
+                    org_id, webhook_event_id, "slack_alert", fallback_channel
+                )
+                fallback_msg = (
+                    f"[FALLBACK TRIAGE] Primary and Secondary LLMs unavailable for "
+                    f"event={normalized.external_event_id} ({customer.company_name}). "
+                    f"Applied {decision.action} ({decision.severity}): {decision.issue_title}"
+                )
+
+                async def _run_fallback_alert() -> dict[str, Any]:
+                    return await active_agent.dispatch_github_or_slack(
+                        **_dispatch_kwargs(
+                            dispatch_action="escalate_sla",
+                            idem_key=fallback_idem,
+                            channel_override=fallback_channel,
+                            slack_text_override=fallback_msg,
+                        )
+                    )
+
+                _, ran_fb = await execute_idempotent_action(
+                    org_id=org_id,
+                    event_id=webhook_event_id,
+                    action_type="slack_alert",
+                    target=fallback_channel,
+                    executor=_run_fallback_alert,
+                )
+                if ran_fb:
+                    executed_actions.append(f"slack_alert:{fallback_channel}")
+                else:
+                    deduplicated_actions.append(f"slack_alert:{fallback_channel}")
+
+        final_status = "fallback_triaged" if outcome.used_fallback else "succeeded"
         now = datetime.now(UTC)
 
         async with tenant_session(org_id) as session:
@@ -223,6 +332,7 @@ async def execute_webhook_event(
                 )
             ).scalar_one()
             run_row.status = final_status
+            run_row.fallback_used = outcome.used_fallback
             run_row.model_used = outcome.model_used
             run_row.action_taken = decision.action
             run_row.decision_json = decision.model_dump(mode="json")
@@ -231,6 +341,7 @@ async def execute_webhook_event(
             run_row.completion_tokens = outcome.completion_tokens
             run_row.total_cost_usd = outcome.cost_usd
             run_row.latency_ms = max(total_timer.elapsed_ms, outcome.latency_ms)
+            run_row.last_error = None
             run_row.completed_at = now
 
             event_row = (
@@ -241,12 +352,13 @@ async def execute_webhook_event(
                     )
                 )
             ).scalar_one()
-            event_row.status = "completed"
+            event_row.status = final_status
             event_row.last_error = None
             event_row.processed_at = now
 
         return {
             "status": final_status,
+            "fallback_used": outcome.used_fallback,
             "run_id": str(run_id),
             "action": decision.action,
             "executed_actions": executed_actions,
@@ -254,14 +366,15 @@ async def execute_webhook_event(
         }
 
     except Exception as exc:
+        sanitized_err = sanitize_error_message(str(exc))
         async with tenant_session(org_id) as session:
             run_row = (
                 await session.execute(
                     select(AgentRun).where(AgentRun.id == run_id, AgentRun.org_id == org_id)
                 )
             ).scalar_one()
-            run_row.status = "failed"
-            run_row.error_message = str(exc)[:1500]
+            run_row.status = "processing"
+            run_row.last_error = sanitized_err
             run_row.completed_at = datetime.now(UTC)
 
             event_row = (
@@ -272,7 +385,7 @@ async def execute_webhook_event(
                     )
                 )
             ).scalar_one()
-            event_row.last_error = str(exc)[:1500]
+            event_row.last_error = sanitized_err
         raise
 
 
@@ -284,6 +397,8 @@ async def transition_to_dlq(
 ) -> None:
     """Mark the latest run and webhook event as ``dlq`` once retries are exhausted."""
     now = datetime.now(UTC)
+    sanitized_err = sanitize_error_message(error_message)
+
     async with tenant_session(org_id) as session:
         event_row = (
             await session.execute(
@@ -294,7 +409,7 @@ async def transition_to_dlq(
             )
         ).scalar_one()
         event_row.status = "dlq"
-        event_row.last_error = error_message[:1500]
+        event_row.last_error = sanitized_err
         event_row.processed_at = now
 
         latest_run = (
@@ -310,7 +425,7 @@ async def transition_to_dlq(
         ).scalar_one_or_none()
         if latest_run is not None:
             latest_run.status = "dlq"
-            latest_run.error_message = error_message[:1500]
+            latest_run.last_error = sanitized_err
             latest_run.completed_at = now
 
 
@@ -321,7 +436,7 @@ async def process_webhook_event(
     *,
     agent: EscalationAgent | None = None,
 ) -> dict[str, Any]:
-    """arq task entrypoint with exponential retry and DLQ transition."""
+    """arq task entrypoint with 10s/30s/90s exponential deferrals and DLQ transition."""
     settings = get_settings()
     job_try = int(ctx.get("job_try", 1))
     max_tries = int(ctx.get("max_tries", settings.worker_max_tries))
@@ -337,14 +452,15 @@ async def process_webhook_event(
         )
     except Exception as exc:
         if job_try < max_tries:
-            defer_seconds = settings.worker_base_backoff_seconds * (2 ** (job_try - 1))
+            delays = settings.worker_retry_delays_seconds
+            defer_seconds = float(delays[min(job_try - 1, len(delays) - 1)])
             logger.warning(
-                "Webhook event %s attempt %s/%s failed, retrying in %.1fs: %s",
+                "Webhook event %s attempt %s/%s failed, retrying in %.0fs: %s",
                 webhook_event_id,
                 job_try,
                 max_tries,
                 defer_seconds,
-                exc,
+                sanitize_error_message(str(exc)),
             )
             raise Retry(defer=defer_seconds) from exc
 
@@ -352,7 +468,7 @@ async def process_webhook_event(
             "Webhook event %s exhausted %s attempts, transitioning to DLQ: %s",
             webhook_event_id,
             max_tries,
-            exc,
+            sanitize_error_message(str(exc)),
         )
         await transition_to_dlq(
             webhook_event_id=parsed_event_id,
@@ -363,5 +479,5 @@ async def process_webhook_event(
             "status": "dlq",
             "webhook_event_id": webhook_event_id,
             "org_id": org_id,
-            "error": str(exc),
+            "error": sanitize_error_message(str(exc)),
         }

@@ -192,8 +192,8 @@ async def _seed_demo_async() -> list[tuple[str, str, str, str]]:
                     WebhookEvent(
                         id=dlq_evt_id,
                         org_id=org.id,
-                        source="email",
-                        external_event_id=f"seed-dlq-{spec['slug']}",
+                        provider="email",
+                        provider_event_id=f"seed-dlq-{spec['slug']}",
                         payload={
                             "message_id": f"seed-dlq-{spec['slug']}",
                             "from_email": f"cto@{ent_domain}",
@@ -202,7 +202,7 @@ async def _seed_demo_async() -> list[tuple[str, str, str, str]]:
                         },
                         signature_verified=True,
                         status="dlq",
-                        attempts=3,
+                        attempt_count=3,
                         last_error="Simulated upstream 503 exhaustion during demo seed",
                     )
                 )
@@ -215,9 +215,9 @@ async def _seed_demo_async() -> list[tuple[str, str, str, str]]:
                         status="dlq",
                         model_used="gpt-4o-mini",
                         action_taken="pending",
-                        attempt=3,
+                        attempt_count=3,
                         latency_ms=412.5,
-                        error_message="Simulated upstream 503 exhaustion during demo seed",
+                        last_error="Simulated upstream 503 exhaustion during demo seed",
                     )
                 )
 
@@ -422,6 +422,8 @@ async def _replay_dlq_async(org_slug: str, run_id: str | None) -> list[str]:
                     )
                 )
             ).scalar_one()
+            run.status = "queued"
+            run.last_error = None
             evt.status = "queued"
             evt.last_error = None
             to_enqueue.append((str(evt.id), str(org.id)))

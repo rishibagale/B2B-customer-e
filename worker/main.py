@@ -34,5 +34,6 @@ class WorkerSettings:
     functions: ClassVar[list[Any]] = [process_webhook_event]
     redis_settings = settings.arq_redis_settings()
     max_tries = settings.worker_max_tries
+    retry_jobs = True
     on_startup = startup
     on_shutdown = shutdown

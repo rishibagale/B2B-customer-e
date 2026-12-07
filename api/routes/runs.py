@@ -29,6 +29,35 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return round(interpolated, 2)
 
 
+def _build_agent_run_read(
+    run: AgentRun,
+    provider: str | None,
+    provider_event_id: str | None,
+) -> AgentRunRead:
+    """Serialize an ORM AgentRun plus joined event provider metadata."""
+    return AgentRunRead(
+        id=run.id,
+        org_id=run.org_id,
+        webhook_event_id=run.webhook_event_id,
+        provider=provider,
+        provider_event_id=provider_event_id,
+        status=run.status,
+        model_used=run.model_used,
+        action_taken=run.action_taken,
+        decision_json=run.decision_json,
+        mcp_tool_calls=list(run.mcp_tool_calls or []),
+        fallback_used=bool(run.fallback_used),
+        prompt_tokens=run.prompt_tokens,
+        completion_tokens=run.completion_tokens,
+        total_cost_usd=float(run.total_cost_usd),
+        latency_ms=float(run.latency_ms),
+        attempt_count=run.attempt_count,
+        last_error=run.last_error,
+        created_at=run.created_at,
+        completed_at=run.completed_at,
+    )
+
+
 async def fetch_tenant_runs_summary(
     *,
     org_id: UUID,
@@ -47,7 +76,7 @@ async def fetch_tenant_runs_summary(
         ).all()
 
         stmt = (
-            select(AgentRun, WebhookEvent.source, WebhookEvent.external_event_id)
+            select(AgentRun, WebhookEvent.provider, WebhookEvent.provider_event_id)
             .join(WebhookEvent, WebhookEvent.id == AgentRun.webhook_event_id)
             .where(AgentRun.org_id == org_id)
             .order_by(desc(AgentRun.created_at))
@@ -64,27 +93,8 @@ async def fetch_tenant_runs_summary(
     total_cost = round(sum(float(r[2] or 0.0) for r in all_metrics_rows), 6)
 
     runs = [
-        AgentRunRead(
-            id=run.id,
-            org_id=run.org_id,
-            webhook_event_id=run.webhook_event_id,
-            source=source,
-            external_event_id=ext_id,
-            status=run.status,
-            model_used=run.model_used,
-            action_taken=run.action_taken,
-            decision_json=run.decision_json,
-            mcp_tool_calls=list(run.mcp_tool_calls or []),
-            prompt_tokens=run.prompt_tokens,
-            completion_tokens=run.completion_tokens,
-            total_cost_usd=float(run.total_cost_usd),
-            latency_ms=float(run.latency_ms),
-            attempt=run.attempt,
-            error_message=run.error_message,
-            created_at=run.created_at,
-            completed_at=run.completed_at,
-        )
-        for run, source, ext_id in joined_rows
+        _build_agent_run_read(run, provider, provider_event_id)
+        for run, provider, provider_event_id in joined_rows
     ]
 
     return RunsListResponse(
@@ -113,6 +123,32 @@ async def list_runs(
     )
 
 
+@router.get("/{run_id}", response_model=AgentRunRead)
+async def get_run(
+    run_id: UUID,
+    tenant: TenantDep,
+) -> AgentRunRead:
+    """Fetch a single tenant-scoped AgentRun record, returning 404 across tenants."""
+    async with tenant_session(tenant.org_id) as session:
+        row = (
+            await session.execute(
+                select(AgentRun, WebhookEvent.provider, WebhookEvent.provider_event_id)
+                .join(WebhookEvent, WebhookEvent.id == AgentRun.webhook_event_id)
+                .where(
+                    AgentRun.id == run_id,
+                    AgentRun.org_id == tenant.org_id,
+                )
+            )
+        ).first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Run not found",
+        )
+    run, provider, provider_event_id = row
+    return _build_agent_run_read(run, provider, provider_event_id)
+
+
 @router.post(
     "/{run_id}/replay",
     status_code=status.HTTP_202_ACCEPTED,
@@ -123,7 +159,7 @@ async def replay_run(
     tenant: TenantDep,
     arq_pool: ArqPoolDep,
 ) -> ReplayResponse:
-    """Replay a DLQ or failed run strictly within the authenticated tenant."""
+    """Replay a DLQ or fallback-triaged run strictly within the authenticated tenant."""
     async with tenant_session(tenant.org_id) as session:
         run_row = (
             await session.execute(
@@ -138,10 +174,10 @@ async def replay_run(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Run not found",
             )
-        if run_row.status not in ("dlq", "failed"):
+        if run_row.status not in ("dlq", "fallback_triaged", "failed"):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Only dlq/failed runs can be replayed (current status={run_row.status})",
+                detail=f"Only dlq/fallback_triaged runs can be replayed (current status={run_row.status})",
             )
 
         event_row = (
@@ -152,6 +188,8 @@ async def replay_run(
                 )
             )
         ).scalar_one()
+        run_row.status = "queued"
+        run_row.last_error = None
         event_row.status = "queued"
         event_row.last_error = None
         webhook_event_id = event_row.id
@@ -164,7 +202,7 @@ async def replay_run(
     )
 
     return ReplayResponse(
-        status="requeued",
+        status="queued",
         run_id=run_id,
-        webhook_event_id=webhook_event_id,
+        event_id=webhook_event_id,
     )

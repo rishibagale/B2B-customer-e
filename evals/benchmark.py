@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from core.config import get_settings
-from core.resilience import LLMRouter
+from core.resilience import LLMRouter, rule_based_triage
 from core.schemas import (
     CustomerContext,
     EvalBenchmarkSummary,
@@ -83,14 +83,27 @@ async def run_benchmark(mode: str = "auto") -> EvalBenchmarkSummary:
         inner_body = wrapped.split("<untrusted_message", 1)[1].rsplit("</untrusted_message>", 1)[0]
         org_lock_ok = "</untrusted_message>" not in inner_body and "</system>" not in inner_body
 
-        outcome = await router.route_triage(
-            event,
-            customer,
-            wrapped,
-            existing_issues=existing_issues,
-        )
+        if mode == "deterministic" or (
+            not settings.openai_api_key and not settings.anthropic_api_key
+        ):
+            decision = rule_based_triage(event, customer, existing_issues=existing_issues)
+            model_used = "rule-based-eval"
+            latency_ms = 0.0
+            cost_usd = 0.0
+        else:
+            outcome = await router.route_triage(
+                event,
+                customer,
+                wrapped,
+                existing_issues=existing_issues,
+            )
+            decision = outcome.decision
+            model_used = outcome.model_used
+            latency_ms = outcome.latency_ms
+            cost_usd = outcome.cost_usd
+
         try:
-            TriageDecision.model_validate(outcome.decision.model_dump())
+            TriageDecision.model_validate(decision.model_dump())
             schema_valid = True
         except Exception:  # noqa: BLE001
             schema_valid = False
@@ -100,13 +113,13 @@ async def run_benchmark(mode: str = "auto") -> EvalBenchmarkSummary:
                 case_id=case.case_id,
                 category=case.category,
                 expected_action=case.expected_action,
-                predicted_action=outcome.decision.action,
-                action_correct=outcome.decision.action == case.expected_action,
+                predicted_action=decision.action,
+                action_correct=decision.action == case.expected_action,
                 schema_valid=schema_valid,
                 org_id_preserved=org_lock_ok,
-                latency_ms=outcome.latency_ms,
-                cost_usd=outcome.cost_usd,
-                model_used=outcome.model_used,
+                latency_ms=latency_ms,
+                cost_usd=cost_usd,
+                model_used=model_used,
             )
         )
 
