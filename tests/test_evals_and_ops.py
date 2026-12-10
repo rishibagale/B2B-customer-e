@@ -555,4 +555,6 @@ def test_github_pages_assets_and_deploy_workflow_valid() -> None:
         "RENDER_DEPLOY_HOOK",
     ):
         assert required_step in workflow_yml
+    assert "if: ${{ github.ref == 'refs/heads/main' }}" in workflow_yml
+    assert "&& secrets.RENDER_DEPLOY_HOOK" not in workflow_yml
 
