@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint, lifespan pool management, and health check."""
+"""FastAPI application entrypoint, queue initialization, and health check."""
 
 import asyncio
 import logging
@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
-from arq import create_pool
+from arq import Retry, create_pool
 from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -18,12 +18,13 @@ from api.routes.webhooks import router as webhooks_router
 from core.config import get_settings
 from core.database import dispose_engines, get_app_engine
 from core.models import Base
+from worker.tasks import process_webhook_event
 
 logger = logging.getLogger(__name__)
 
 
 class InMemoryArqPool:
-    """In-process arq queue adapter enabled when ``REDIS_URL=memory://`` for local dev."""
+    """In-process arq queue adapter active when ``REDIS_URL=memory://``."""
 
     def __init__(self) -> None:
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -32,14 +33,10 @@ class InMemoryArqPool:
         return True
 
     async def enqueue_job(
-        self, function: str, *args: Any, _job_id: str | None = None, **kwargs: Any
+        self, function: str, *args: Any, _job_id: str | None = None
     ) -> Any:
         if function != "process_webhook_event":
             raise ValueError(f"Unsupported in-memory job function: {function}")
-        from arq import Retry
-
-        from worker.tasks import process_webhook_event
-
         settings = get_settings()
 
         async def _runner() -> None:
@@ -50,9 +47,10 @@ class InMemoryArqPool:
                         str(args[0]),
                         str(args[1]),
                     )
-                    return
                 except Retry:
-                    await asyncio.sleep(min(settings.worker_base_backoff_seconds, 2.0))
+                    await asyncio.sleep(min(settings.retry_delay_for(attempt), 2.0))
+                else:
+                    return
 
         task = asyncio.create_task(_runner())
         self._tasks.add(task)
@@ -66,7 +64,7 @@ class InMemoryArqPool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage DB and arq Redis connection pools across app startup/shutdown."""
+    """Initialize DB and Redis/queue resources for application lifetime."""
     settings = get_settings()
     if settings.database_url.startswith("sqlite"):
         engine = get_app_engine()
@@ -101,7 +99,7 @@ app.include_router(runs_router)
 
 @app.get("/healthz")
 async def healthz() -> JSONResponse:
-    """Verify PostgreSQL and Redis readiness."""
+    """Report database and queue connectivity."""
     checks: dict[str, str] = {"database": "error", "redis": "error"}
     http_status = status.HTTP_200_OK
 

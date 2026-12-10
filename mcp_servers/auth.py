@@ -24,7 +24,7 @@ def get_locked_claims() -> InternalMCPClaims:
 
 
 def get_locked_org_id() -> UUID:
-    """Return the cryptographically locked ``org_id`` for the active MCP request."""
+    """Return verified ``org_id`` for the active MCP request."""
     return get_locked_claims().org_id
 
 

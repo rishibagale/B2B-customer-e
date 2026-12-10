@@ -1,4 +1,4 @@
-"""Streamable HTTP MCP server for GitHub issues & Slack alerts with DRY_RUN and live httpx execution."""
+"""Streamable HTTP MCP server for GitHub issue sync and Slack escalation alerts."""
 
 import hashlib
 import time
@@ -13,14 +13,14 @@ from starlette.responses import JSONResponse
 
 from core.config import Settings, get_settings
 from core.database import tenant_session
-from core.models import OutboundAction
-from core.resilience import request_with_retry
+from core.http_retry import request_with_retry
+from core.models import ActionStatus, OutboundAction
 from mcp_servers.auth import MCPJwtAuthMiddleware, get_locked_org_id
 
 mcp = MCPServer("github-slack-mcp")
 
 
-def _validate_non_empty(value: str, field_name: str) -> str:
+def _require_text(value: str, field_name: str) -> str:
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field_name} must be non-empty")
@@ -32,63 +32,100 @@ def _deterministic_issue_number(org_id: UUID, repo: str, title: str) -> int:
     return 100 + (int(digest[:6], 16) % 9000)
 
 
-def _should_use_live_github(settings: Settings) -> bool:
-    return not settings.dry_run and bool(settings.github_token)
-
-
-def _should_use_live_slack(settings: Settings) -> bool:
-    return not settings.dry_run and bool(settings.slack_bot_token)
-
-
-@mcp.tool()
-async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
-    """Search open GitHub issues for the locked org_id (dry-run DB ledger or live GitHub API)."""
-    org_id = get_locked_org_id()
-    target_repo = _validate_non_empty(repo, "repo")
-    clean_query = query.strip()
-    settings = get_settings()
-
-    q_param = f"repo:{target_repo} is:issue is:open {clean_query}".strip()
-    headers = {
+def _github_headers(settings: Settings) -> dict[str, str]:
+    return {
         "Authorization": f"Bearer {settings.github_token or 'dry-run-token'}",
         "Accept": "application/vnd.github+json",
     }
 
+
+def _slack_headers(settings: Settings) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {settings.slack_bot_token or 'dry-run-token'}",
+        "Content-Type": "application/json",
+    }
+
+
+async def _dispatch_connector_http(
+    *,
+    method: str,
+    endpoint: str,
+    headers: dict[str, str],
+    live_enabled: bool,
+    settings: Settings,
+    params: dict[str, Any] | None = None,
+    json_payload: dict[str, Any] | None = None,
+    fallback_webhook_payload: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Build outbound request; execute with retry if live, or relay fallback webhook."""
     async with httpx.AsyncClient(timeout=10.0) as client:
         built_req = client.build_request(
-            "GET",
-            "https://api.github.com/search/issues",
+            method,
+            endpoint,
             headers=headers,
-            params={"q": q_param, "per_page": 5},
+            params=params,
+            json=json_payload,
         )
-        if _should_use_live_github(settings):
+        request_url = str(built_req.url)
+        if live_enabled:
             resp = await request_with_retry(
                 client,
                 built_req.method,
-                str(built_req.url),
+                request_url,
                 headers=headers,
+                json=json_payload,
                 max_attempts=settings.http_max_attempts,
                 base_wait=1.0,
                 max_wait=30.0,
             )
-            items = resp.json().get("items", [])
-            return {
-                "org_id": str(org_id),
-                "dry_run": False,
-                "repo": target_repo,
-                "request_url": str(built_req.url),
-                "issues": [
-                    {
-                        "number": item["number"],
-                        "title": item["title"],
-                        "url": item["html_url"],
-                        "state": item["state"],
-                    }
-                    for item in items
-                ],
-            }
+            return request_url, resp.json()
 
-    # DRY_RUN=True (or no live GitHub token): inspect tenant-scoped DB outbound ledger
+        if not settings.dry_run and settings.fallback_alert_webhook_url and fallback_webhook_payload:
+            await request_with_retry(
+                client,
+                "POST",
+                settings.fallback_alert_webhook_url,
+                json=fallback_webhook_payload,
+                max_attempts=2,
+            )
+
+    return request_url, None
+
+
+@mcp.tool()
+async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
+    """Search open GitHub issues scoped to the caller's tenant."""
+    org_id = get_locked_org_id()
+    target_repo = _require_text(repo, "repo")
+    clean_query = query.strip()
+    settings = get_settings()
+
+    q_param = f"repo:{target_repo} is:issue is:open {clean_query}".strip()
+    request_url, live_data = await _dispatch_connector_http(
+        method="GET",
+        endpoint="https://api.github.com/search/issues",
+        headers=_github_headers(settings),
+        params={"q": q_param, "per_page": 5},
+        live_enabled=not settings.dry_run and bool(settings.github_token),
+        settings=settings,
+    )
+    if live_data is not None:
+        return {
+            "org_id": str(org_id),
+            "dry_run": False,
+            "repo": target_repo,
+            "request_url": request_url,
+            "issues": [
+                {
+                    "number": item["number"],
+                    "title": item["title"],
+                    "url": item["html_url"],
+                    "state": item["state"],
+                }
+                for item in live_data.get("items", [])
+            ],
+        }
+
     terms = [tok.lower() for tok in clean_query.split() if len(tok) > 2]
     async with tenant_session(org_id) as session:
         stmt = (
@@ -96,7 +133,7 @@ async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
             .where(
                 OutboundAction.org_id == org_id,
                 OutboundAction.action_type == "create_issue",
-                OutboundAction.status == "completed",
+                OutboundAction.status == ActionStatus.COMPLETED,
             )
             .order_by(desc(OutboundAction.created_at))
             .limit(25)
@@ -123,7 +160,7 @@ async def search_open_issues(repo: str, query: str) -> dict[str, Any]:
         "org_id": str(org_id),
         "dry_run": True,
         "repo": target_repo,
-        "request_url": str(built_req.url),
+        "request_url": request_url,
         "issues": issues[:5],
     }
 
@@ -135,53 +172,38 @@ async def create_github_issue(
     body: str,
     labels: list[str],
 ) -> dict[str, Any]:
-    """Create a GitHub issue in ``repo`` under the locked org_id."""
+    """Create a GitHub issue in ``repo`` for the caller's tenant."""
     org_id = get_locked_org_id()
-    target_repo = _validate_non_empty(repo, "repo")
-    clean_title = _validate_non_empty(title, "title")
-    clean_body = _validate_non_empty(body, "body")
+    target_repo = _require_text(repo, "repo")
+    clean_title = _require_text(title, "title")
+    clean_body = _require_text(body, "body")
     settings = get_settings()
 
-    headers = {
-        "Authorization": f"Bearer {settings.github_token or 'dry-run-token'}",
-        "Accept": "application/vnd.github+json",
-    }
     json_payload = {"title": clean_title, "body": clean_body, "labels": labels}
-    endpoint = f"https://api.github.com/repos/{target_repo}/issues"
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        built_req = client.build_request("POST", endpoint, headers=headers, json=json_payload)
-        if _should_use_live_github(settings):
-            resp = await request_with_retry(
-                client,
-                built_req.method,
-                str(built_req.url),
-                headers=headers,
-                json=json_payload,
-                max_attempts=settings.http_max_attempts,
-                base_wait=1.0,
-                max_wait=30.0,
-            )
-            data = resp.json()
-            return {
-                "org_id": str(org_id),
-                "dry_run": False,
-                "repo": target_repo,
-                "issue_number": data["number"],
-                "title": data["title"],
-                "labels": labels,
-                "url": data["html_url"],
-                "request_url": str(built_req.url),
-            }
-
-        if not settings.dry_run and settings.fallback_alert_webhook_url:
-            await request_with_retry(
-                client,
-                "POST",
-                settings.fallback_alert_webhook_url,
-                json={"event": "github_issue_created", "repo": target_repo, **json_payload},
-                max_attempts=2,
-            )
+    request_url, live_data = await _dispatch_connector_http(
+        method="POST",
+        endpoint=f"https://api.github.com/repos/{target_repo}/issues",
+        headers=_github_headers(settings),
+        json_payload=json_payload,
+        live_enabled=not settings.dry_run and bool(settings.github_token),
+        settings=settings,
+        fallback_webhook_payload={
+            "event": "github_issue_created",
+            "repo": target_repo,
+            **json_payload,
+        },
+    )
+    if live_data is not None:
+        return {
+            "org_id": str(org_id),
+            "dry_run": False,
+            "repo": target_repo,
+            "issue_number": live_data["number"],
+            "title": live_data["title"],
+            "labels": labels,
+            "url": live_data["html_url"],
+            "request_url": request_url,
+        }
 
     issue_number = _deterministic_issue_number(org_id, target_repo, clean_title)
     return {
@@ -192,64 +214,45 @@ async def create_github_issue(
         "title": clean_title,
         "labels": labels,
         "url": f"https://github.com/{target_repo}/issues/{issue_number}",
-        "request_url": str(built_req.url),
+        "request_url": request_url,
     }
 
 
 @mcp.tool()
 async def comment_github_issue(repo: str, issue_number: int, body: str) -> dict[str, Any]:
-    """Post a follow-up comment on an existing GitHub issue under the locked org_id."""
+    """Post a follow-up comment on an existing GitHub issue."""
     org_id = get_locked_org_id()
-    target_repo = _validate_non_empty(repo, "repo")
-    clean_body = _validate_non_empty(body, "body")
+    target_repo = _require_text(repo, "repo")
+    clean_body = _require_text(body, "body")
     if issue_number <= 0:
         raise ValueError("issue_number must be positive")
     settings = get_settings()
 
-    headers = {
-        "Authorization": f"Bearer {settings.github_token or 'dry-run-token'}",
-        "Accept": "application/vnd.github+json",
-    }
-    endpoint = f"https://api.github.com/repos/{target_repo}/issues/{issue_number}/comments"
     json_payload = {"body": clean_body}
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        built_req = client.build_request("POST", endpoint, headers=headers, json=json_payload)
-        if _should_use_live_github(settings):
-            resp = await request_with_retry(
-                client,
-                built_req.method,
-                str(built_req.url),
-                headers=headers,
-                json=json_payload,
-                max_attempts=settings.http_max_attempts,
-                base_wait=1.0,
-                max_wait=30.0,
-            )
-            data = resp.json()
-            return {
-                "org_id": str(org_id),
-                "dry_run": False,
-                "repo": target_repo,
-                "issue_number": issue_number,
-                "comment_id": data.get("id"),
-                "url": data.get("html_url", ""),
-                "request_url": str(built_req.url),
-            }
-
-        if not settings.dry_run and settings.fallback_alert_webhook_url:
-            await request_with_retry(
-                client,
-                "POST",
-                settings.fallback_alert_webhook_url,
-                json={
-                    "event": "github_issue_commented",
-                    "repo": target_repo,
-                    "issue_number": issue_number,
-                    **json_payload,
-                },
-                max_attempts=2,
-            )
+    request_url, live_data = await _dispatch_connector_http(
+        method="POST",
+        endpoint=f"https://api.github.com/repos/{target_repo}/issues/{issue_number}/comments",
+        headers=_github_headers(settings),
+        json_payload=json_payload,
+        live_enabled=not settings.dry_run and bool(settings.github_token),
+        settings=settings,
+        fallback_webhook_payload={
+            "event": "github_issue_commented",
+            "repo": target_repo,
+            "issue_number": issue_number,
+            **json_payload,
+        },
+    )
+    if live_data is not None:
+        return {
+            "org_id": str(org_id),
+            "dry_run": False,
+            "repo": target_repo,
+            "issue_number": issue_number,
+            "comment_id": live_data.get("id"),
+            "url": live_data.get("html_url", ""),
+            "request_url": request_url,
+        }
 
     comment_id = 10000 + (_deterministic_issue_number(org_id, target_repo, clean_body) % 9000)
     return {
@@ -259,82 +262,62 @@ async def comment_github_issue(repo: str, issue_number: int, body: str) -> dict[
         "issue_number": issue_number,
         "comment_id": comment_id,
         "url": f"https://github.com/{target_repo}/issues/{issue_number}#issuecomment-{comment_id}",
-        "request_url": str(built_req.url),
+        "request_url": request_url,
     }
 
 
 @mcp.tool()
 async def post_slack_alert(channel: str, text: str) -> dict[str, Any]:
-    """Send an escalation alert to a Slack channel under the locked org_id."""
+    """Send an escalation alert to a Slack channel."""
     org_id = get_locked_org_id()
-    target_channel = _validate_non_empty(channel, "channel")
-    clean_text = _validate_non_empty(text, "text")
+    target_channel = _require_text(channel, "channel")
+    clean_text = _require_text(text, "text")
     settings = get_settings()
 
-    headers = {
-        "Authorization": f"Bearer {settings.slack_bot_token or 'dry-run-token'}",
-        "Content-Type": "application/json",
-    }
-    endpoint = "https://slack.com/api/chat.postMessage"
     json_payload = {"channel": target_channel, "text": clean_text}
+    request_url, live_data = await _dispatch_connector_http(
+        method="POST",
+        endpoint="https://slack.com/api/chat.postMessage",
+        headers=_slack_headers(settings),
+        json_payload=json_payload,
+        live_enabled=not settings.dry_run and bool(settings.slack_bot_token),
+        settings=settings,
+        fallback_webhook_payload={"event": "slack_alert", **json_payload},
+    )
+    if live_data is not None:
+        return {
+            "org_id": str(org_id),
+            "dry_run": False,
+            "channel": target_channel,
+            "ok": bool(live_data.get("ok", False)),
+            "ts": live_data.get("ts", ""),
+            "request_url": request_url,
+        }
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        built_req = client.build_request("POST", endpoint, headers=headers, json=json_payload)
-        if _should_use_live_slack(settings):
-            resp = await request_with_retry(
-                client,
-                built_req.method,
-                str(built_req.url),
-                headers=headers,
-                json=json_payload,
-                max_attempts=settings.http_max_attempts,
-                base_wait=1.0,
-                max_wait=30.0,
-            )
-            data = resp.json()
-            return {
-                "org_id": str(org_id),
-                "dry_run": False,
-                "channel": target_channel,
-                "ok": bool(data.get("ok", False)),
-                "ts": data.get("ts", ""),
-                "request_url": str(built_req.url),
-            }
-
-        if not settings.dry_run and settings.fallback_alert_webhook_url:
-            await request_with_retry(
-                client,
-                "POST",
-                settings.fallback_alert_webhook_url,
-                json={"event": "slack_alert", **json_payload},
-                max_attempts=2,
-            )
-
-    mock_ts = f"{int(time.time())}.000100"
     return {
         "org_id": str(org_id),
         "dry_run": True,
         "channel": target_channel,
         "ok": True,
-        "ts": mock_ts,
+        "ts": f"{int(time.time())}.000100",
         "text_preview": clean_text[:200],
-        "request_url": str(built_req.url),
+        "request_url": request_url,
     }
 
 
 @mcp.custom_route("/healthz", methods=["GET"])
 async def healthz(_request: Request) -> JSONResponse:
-    """Return service health status."""
+    """Return service readiness."""
     return JSONResponse({"status": "ok", "service": "mcp-github-slack"})
 
 
 def create_app() -> MCPJwtAuthMiddleware:
-    """Create a fresh ASGI app instance with an isolated StreamableHTTPSessionManager."""
+    """Build an isolated ASGI app instance for the MCP HTTP transport."""
     starlette_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
         json_response=True,
-        host="0.0.0.0",
+        host="0.0.0.0",  # noqa: S104
     )
     return MCPJwtAuthMiddleware(starlette_app)
 

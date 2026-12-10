@@ -1,7 +1,8 @@
-"""Async SQLAlchemy engine management, tenant RLS scoping, and dialect helpers."""
+"""Async SQLAlchemy engine registry and transaction-scoped RLS helpers."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -18,10 +19,16 @@ from sqlalchemy.ext.asyncio import (
 from core.config import get_settings
 from core.models import ApiKey, Organization
 
-_app_engine: AsyncEngine | None = None
-_admin_engine: AsyncEngine | None = None
-_app_session_factory: async_sessionmaker[AsyncSession] | None = None
-_admin_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+@dataclass(slots=True)
+class _EngineRegistry:
+    app_engine: AsyncEngine | None = None
+    admin_engine: AsyncEngine | None = None
+    app_session_factory: async_sessionmaker[AsyncSession] | None = None
+    admin_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+_registry = _EngineRegistry()
 
 
 def _build_engine(url: str) -> AsyncEngine:
@@ -38,73 +45,77 @@ def configure_engines(
     app_engine: AsyncEngine | None = None,
     admin_engine: AsyncEngine | None = None,
 ) -> None:
-    """Configure or override global async engines (used at startup and in tests)."""
-    global _app_engine, _admin_engine, _app_session_factory, _admin_session_factory
+    """Initialize or replace shared async engines and session factories."""
     settings = get_settings()
-    _app_engine = app_engine or _build_engine(app_url or settings.database_url)
-    _admin_engine = admin_engine or (
-        _app_engine
-        if (app_url and app_url.startswith("sqlite")) or (app_engine is not None and admin_url is None)
+    resolved_app = app_engine or _build_engine(app_url or settings.database_url)
+    use_shared_sqlite = bool(app_url and app_url.startswith("sqlite")) or (
+        app_engine is not None and admin_url is None
+    )
+    resolved_admin = admin_engine or (
+        resolved_app
+        if use_shared_sqlite
         else _build_engine(admin_url or settings.database_admin_url)
     )
-    _app_session_factory = async_sessionmaker(_app_engine, expire_on_commit=False)
-    _admin_session_factory = async_sessionmaker(_admin_engine, expire_on_commit=False)
+    _registry.app_engine = resolved_app
+    _registry.admin_engine = resolved_admin
+    _registry.app_session_factory = async_sessionmaker(resolved_app, expire_on_commit=False)
+    _registry.admin_session_factory = async_sessionmaker(resolved_admin, expire_on_commit=False)
 
 
 def get_app_engine() -> AsyncEngine:
-    """Return the runtime app engine (using non-superuser ``app_user`` on PostgreSQL)."""
-    if _app_engine is None:
+    """Return the runtime engine (bound to non-superuser ``app_user`` on PostgreSQL)."""
+    if _registry.app_engine is None:
         configure_engines()
-    assert _app_engine is not None
-    return _app_engine
+    if _registry.app_engine is None:
+        raise RuntimeError("App database engine failed to initialize")
+    return _registry.app_engine
 
 
 def get_admin_engine() -> AsyncEngine:
     """Return the admin engine used for migrations and tenant provisioning."""
-    if _admin_engine is None:
+    if _registry.admin_engine is None:
         configure_engines()
-    assert _admin_engine is not None
-    return _admin_engine
+    if _registry.admin_engine is None:
+        raise RuntimeError("Admin database engine failed to initialize")
+    return _registry.admin_engine
 
 
 def get_app_session_factory() -> async_sessionmaker[AsyncSession]:
-    """Return sessionmaker bound to ``app_engine``."""
-    if _app_session_factory is None:
+    """Return sessionmaker bound to the app engine."""
+    if _registry.app_session_factory is None:
         configure_engines()
-    assert _app_session_factory is not None
-    return _app_session_factory
+    if _registry.app_session_factory is None:
+        raise RuntimeError("App session factory failed to initialize")
+    return _registry.app_session_factory
 
 
 def get_admin_session_factory() -> async_sessionmaker[AsyncSession]:
-    """Return sessionmaker bound to ``admin_engine``."""
-    if _admin_session_factory is None:
+    """Return sessionmaker bound to the admin engine."""
+    if _registry.admin_session_factory is None:
         configure_engines()
-    assert _admin_session_factory is not None
-    return _admin_session_factory
+    if _registry.admin_session_factory is None:
+        raise RuntimeError("Admin session factory failed to initialize")
+    return _registry.admin_session_factory
 
 
 async def dispose_engines() -> None:
-    """Dispose active SQLAlchemy connection pools cleanly."""
-    global _app_engine, _admin_engine, _app_session_factory, _admin_session_factory
-    if _app_engine is not None:
-        await _app_engine.dispose()
-    if _admin_engine is not None and _admin_engine is not _app_engine:
-        await _admin_engine.dispose()
-    _app_engine = None
-    _admin_engine = None
-    _app_session_factory = None
-    _admin_session_factory = None
+    """Close and reset active database connection pools."""
+    if _registry.app_engine is not None:
+        await _registry.app_engine.dispose()
+    if _registry.admin_engine is not None and _registry.admin_engine is not _registry.app_engine:
+        await _registry.admin_engine.dispose()
+    _registry.app_engine = None
+    _registry.admin_engine = None
+    _registry.app_session_factory = None
+    _registry.admin_session_factory = None
 
 
 async def set_tenant_rls(session: AsyncSession, org_id: UUID) -> None:
-    """Bind ``app.current_org_id`` transaction-locally for PostgreSQL RLS enforcement.
-
-    Uses PostgreSQL's ``set_config(..., is_local=true)`` which executes ``SET LOCAL``
-    safely with bind parameters inside the active transaction.
-    """
+    """Bind ``app.current_org_id`` to the active PostgreSQL transaction."""
     session.info["org_id"] = org_id
     bind = session.get_bind()
     if bind.dialect.name == "postgresql":
+        # Parameterized set_config(..., is_local=true) avoids string interpolation in SET LOCAL.
         await session.execute(
             text("SELECT set_config('app.current_org_id', :org_id, true)"),
             {"org_id": str(org_id)},
@@ -113,7 +124,7 @@ async def set_tenant_rls(session: AsyncSession, org_id: UUID) -> None:
 
 @asynccontextmanager
 async def tenant_session(org_id: UUID) -> AsyncIterator[AsyncSession]:
-    """Provide an atomic transaction scoped strictly to ``org_id`` via RLS."""
+    """Yield an atomic transaction bound to ``org_id`` via RLS."""
     factory = get_app_session_factory()
     async with factory() as session, session.begin():
         await set_tenant_rls(session, org_id)
@@ -122,7 +133,7 @@ async def tenant_session(org_id: UUID) -> AsyncIterator[AsyncSession]:
 
 @asynccontextmanager
 async def admin_session() -> AsyncIterator[AsyncSession]:
-    """Provide an admin transaction for CLI org creation, seeding, and migrations."""
+    """Yield an admin transaction for migrations and tenant provisioning."""
     factory = get_admin_session_factory()
     async with factory() as session, session.begin():
         yield session

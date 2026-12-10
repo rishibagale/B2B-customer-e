@@ -1,4 +1,4 @@
-"""Latency timer and per-model token cost telemetry helpers."""
+"""Wall-clock timing and model token-cost calculation."""
 
 import time
 from collections.abc import Iterator

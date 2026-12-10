@@ -1,15 +1,15 @@
-"""MCP client orchestrator wrapping untrusted inputs in <untrusted_message> delimiters."""
+"""MCP client orchestrator isolating untrusted text and tracing tool calls."""
 
 import json
 import logging
 import re
 from collections.abc import Callable
 from email.utils import parseaddr
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlparse
 from uuid import UUID
 
-import httpx2
+import httpx2  # mcp>=2.3.0 StreamableHTTP requires httpx2.AsyncClient rather than httpx.
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -144,7 +144,31 @@ def _extract_mcp_result(result: Any) -> Any:
             items.append(parsed)
     if len(items) == 1:
         return items[0]
-    return items if items else {}
+    return items or {}
+
+
+class AgentProtocol(Protocol):
+    """Contract satisfied by EscalationAgent and worker test doubles."""
+
+    async def triage(
+        self,
+        event: NormalizedEscalationEvent,
+        run_id: UUID,
+        tool_calls_log: list[dict[str, Any]] | None = None,
+    ) -> tuple[TriageOutcome, CustomerContext, str]: ...
+
+    async def dispatch_github_or_slack(
+        self,
+        *,
+        action_type: str,
+        decision: TriageDecision,
+        customer: CustomerContext,
+        jwt_token: str,
+        idempotency_key: str,
+        channel_override: str | None = None,
+        slack_text_override: str | None = None,
+        tool_calls_log: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class StreamableMCPCaller:
@@ -384,14 +408,13 @@ class EscalationAgent:
         action_type: str,
         decision: TriageDecision,
         customer: CustomerContext,
-        event: NormalizedEscalationEvent,
         jwt_token: str,
         idempotency_key: str,
         channel_override: str | None = None,
         slack_text_override: str | None = None,
         tool_calls_log: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Execute one idempotent outbound MCP action against ``github_slack_mcp``."""
+        """Dispatch an outbound GitHub or Slack mutation over MCP."""
         if action_type == "create_issue":
             labels = ["escalation", decision.severity, customer.tier]
             if "needs_manual_triage" in decision.issue_title or "needs_manual_triage" in decision.issue_body:

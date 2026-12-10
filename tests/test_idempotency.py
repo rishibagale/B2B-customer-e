@@ -1,4 +1,4 @@
-"""Concurrent duplicate webhook storm & outbound_actions idempotency tests."""
+"""Inbound deduplication, payload caps, and outbound action ledger idempotency tests."""
 
 import asyncio
 import json
@@ -7,30 +7,30 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
-import httpx2
 import pytest
 import respx
-from asgi_lifespan import LifespanManager
 from sqlalchemy import func, select
 
 from core.config import get_settings
 from core.database import tenant_session
-from core.models import AgentRun, OutboundAction, WebhookEvent
+from core.models import ActionStatus, AgentRun, OutboundAction, RunStatus, WebhookEvent
 from core.resilience import LLMRouter, TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
 from core.security import compute_email_hmac_signature, compute_slack_signature
-from mcp_servers.crm_postgres_mcp import create_app as create_crm_app
-from mcp_servers.github_slack_mcp import create_app as create_gh_slack_app
-from tests.conftest import SpyArqPool, TenantFixture
-from worker.agent import EscalationAgent, StreamableMCPCaller
+from tests.conftest import (
+    SpyArqPool,
+    TenantFixture,
+    open_inprocess_mcp_harness,
+    openai_json_response,
+)
+from worker.agent import EscalationAgent
 from worker.tasks import execute_webhook_event
 
 
 async def test_healthz_and_schema_tables_present(
     api_client: httpx.AsyncClient,
-    isolated_tenants: tuple[TenantFixture, TenantFixture],
 ) -> None:
-    """Verify /healthz returns 200 and dashboard root loads cleanly."""
+    """Verify /healthz returns 200 and dashboard root renders."""
     resp = await api_client.get("/healthz")
     assert resp.status_code == 200
     body = resp.json()
@@ -265,7 +265,10 @@ class _SpyEscalationAgent(EscalationAgent):
         self.dispatched: list[tuple[str, str]] = []
 
     async def triage(
-        self, event: NormalizedEscalationEvent, run_id: UUID
+        self,
+        event: NormalizedEscalationEvent,  # noqa: ARG002
+        run_id: UUID,  # noqa: ARG002
+        tool_calls_log: list[dict[str, Any]] | None = None,  # noqa: ARG002
     ) -> tuple[TriageOutcome, CustomerContext, str]:
         decision = TriageDecision(
             action="create_issue",
@@ -302,13 +305,13 @@ class _SpyEscalationAgent(EscalationAgent):
         self,
         *,
         action_type: str,
-        decision: TriageDecision,
-        customer: CustomerContext,
-        event: NormalizedEscalationEvent,
-        jwt_token: str,
+        decision: TriageDecision,  # noqa: ARG002
+        customer: CustomerContext,  # noqa: ARG002
+        jwt_token: str,  # noqa: ARG002
         idempotency_key: str,
-        channel_override: str | None = None,
-        slack_text_override: str | None = None,
+        channel_override: str | None = None,  # noqa: ARG002
+        slack_text_override: str | None = None,  # noqa: ARG002
+        tool_calls_log: list[dict[str, Any]] | None = None,  # noqa: ARG002
     ) -> dict[str, Any]:
         self.dispatched.append((action_type, idempotency_key))
         return {
@@ -368,236 +371,189 @@ async def test_outbound_actions_deduplication_across_retries(
     assert {r.action_type for r in rows} == {"create_issue", "slack_alert"}
 
 
-async def test_chaos_duplicate_storm_and_midflight_crash_recovery_respx(
+@pytest.mark.usefixtures("live_connector_env")
+async def test_duplicate_storm_and_midflight_crash_recovery(
     api_client: httpx.AsyncClient,
     arq_pool: SpyArqPool,
     isolated_tenants: tuple[TenantFixture, TenantFixture],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """10x concurrent storm creates 1 GitHub issue; mid-flight Slack crash recovers with 0 extra GitHub calls."""
+    """10 concurrent webhooks create 1 GitHub issue; mid-flight Slack failure recovers without duplicates."""
     tenant_a, _ = isolated_tenants
-    monkeypatch.setenv("DRY_RUN", "false")
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
-    get_settings.cache_clear()
-
-    try:
-        settings = get_settings().model_copy(
-            update={
-                "llm_provider_mode": "openai",
-                "openai_api_key": "sk-test-openai",
-                "primary_llm_model": "gpt-4o-mini",
-                "dry_run": False,
-                "github_token": "ghp-test-token",
-                "slack_bot_token": "xoxb-test-token",
-                "crm_mcp_url": "http://crm-mcp/mcp",
-                "github_slack_mcp_url": "http://gh-slack-mcp/mcp",
-            }
-        )
-
-        # Scenario A: 10 concurrent identical signed webhooks -> 1 event -> 1 GitHub issue creation
-        ts = str(int(time.time()))
-        storm_msg_id = f"chaos-storm-{uuid4().hex[:8]}"
-        storm_payload = {
-            "message_id": storm_msg_id,
-            "from_email": f"cto@{tenant_a.domain}",
-            "subject": "SEV1: Enterprise SAML outage",
-            "body": "Production SAML returning 500 across EU cluster.",
+    settings = get_settings().model_copy(
+        update={
+            "llm_provider_mode": "openai",
+            "openai_api_key": "sk-test-openai",
+            "primary_llm_model": "gpt-4o-mini",
+            "dry_run": False,
+            "github_token": "ghp-test-token",
+            "slack_bot_token": "xoxb-test-token",
+            "crm_mcp_url": "http://crm-mcp/mcp",
+            "github_slack_mcp_url": "http://gh-slack-mcp/mcp",
         }
-        raw_body = json.dumps(storm_payload).encode("utf-8")
-        sig = compute_email_hmac_signature(settings.email_webhook_secret, ts, raw_body)
-        storm_headers = {
-            "Authorization": f"Bearer {tenant_a.api_key}",
-            "Content-Type": "application/json",
-            "X-Webhook-Timestamp": ts,
-            "X-Webhook-Signature": sig,
-        }
+    )
 
-        responses = await asyncio.gather(
-            *[api_client.post("/webhooks/email", content=raw_body, headers=storm_headers) for _ in range(10)]
-        )
-        assert all(r.status_code == 202 for r in responses)
-        storm_event_id = UUID(responses[0].json()["event_id"])
-        assert len(arq_pool.enqueued_jobs) == 1
+    ts = str(int(time.time()))
+    storm_msg_id = f"storm-{uuid4().hex[:8]}"
+    storm_payload = {
+        "message_id": storm_msg_id,
+        "from_email": f"cto@{tenant_a.domain}",
+        "subject": "SEV1: Enterprise SAML outage",
+        "body": "Production SAML returning 500 across EU cluster.",
+    }
+    raw_body = json.dumps(storm_payload).encode("utf-8")
+    sig = compute_email_hmac_signature(settings.email_webhook_secret, ts, raw_body)
+    storm_headers = {
+        "Authorization": f"Bearer {tenant_a.api_key}",
+        "Content-Type": "application/json",
+        "X-Webhook-Timestamp": ts,
+        "X-Webhook-Signature": sig,
+    }
 
-        async with tenant_session(tenant_a.org_id) as session:
-            evt_count = (
-                await session.execute(
-                    select(func.count())
-                    .select_from(WebhookEvent)
-                    .where(
-                        WebhookEvent.org_id == tenant_a.org_id,
-                        WebhookEvent.provider_event_id == storm_msg_id,
-                    )
-                )
-            ).scalar_one()
-        assert evt_count == 1
+    responses = await asyncio.gather(
+        *[api_client.post("/webhooks/email", content=raw_body, headers=storm_headers) for _ in range(10)]
+    )
+    assert all(r.status_code == 202 for r in responses)
+    storm_event_id = UUID(responses[0].json()["event_id"])
+    assert len(arq_pool.enqueued_jobs) == 1
 
-        # Scenario B event for mid-flight crash recovery
-        crash_event_id = uuid4()
-        async with tenant_session(tenant_a.org_id) as session:
-            session.add(
-                WebhookEvent(
-                    id=crash_event_id,
-                    org_id=tenant_a.org_id,
-                    provider="email",
-                    provider_event_id=f"midflight-{uuid4().hex[:8]}",
-                    payload={
-                        "message_id": "midflight-1",
-                        "from_email": f"cto@{tenant_a.domain}",
-                        "subject": "SEV1: Payment gateway outage",
-                        "body": "Enterprise checkout failing with 500.",
-                    },
-                    signature_verified=True,
-                    status="queued",
+    async with tenant_session(tenant_a.org_id) as session:
+        evt_count = (
+            await session.execute(
+                select(func.count())
+                .select_from(WebhookEvent)
+                .where(
+                    WebhookEvent.org_id == tenant_a.org_id,
+                    WebhookEvent.provider_event_id == storm_msg_id,
                 )
             )
+        ).scalar_one()
+    assert evt_count == 1
 
-        decision_payload = {
-            "action": "create_issue",
-            "severity": "sev1_critical",
-            "customer_domain": tenant_a.domain,
-            "existing_issue_number": None,
-            "issue_title": "SEV1: Enterprise outage",
-            "issue_body": "Enterprise customers hitting 500 errors.",
-            "slack_summary": "[sev1_critical] Enterprise outage on core platform",
-            "reasoning": "Enterprise tier + production outage.",
-        }
+    crash_event_id = uuid4()
+    async with tenant_session(tenant_a.org_id) as session:
+        session.add(
+            WebhookEvent(
+                id=crash_event_id,
+                org_id=tenant_a.org_id,
+                provider="email",
+                provider_event_id=f"midflight-{uuid4().hex[:8]}",
+                payload={
+                    "message_id": "midflight-1",
+                    "from_email": f"cto@{tenant_a.domain}",
+                    "subject": "SEV1: Payment gateway outage",
+                    "body": "Enterprise checkout failing with 500.",
+                },
+                signature_verified=True,
+                status="queued",
+            )
+        )
 
-        async with (
-            LifespanManager(create_crm_app()) as crm_mgr,
-            LifespanManager(create_gh_slack_app()) as gh_mgr,
-        ):
-            transports = {
-                "http://crm-mcp/mcp": httpx2.ASGITransport(app=crm_mgr.app),
-                "http://gh-slack-mcp/mcp": httpx2.ASGITransport(app=gh_mgr.app),
-            }
+    decision_payload = {
+        "action": "create_issue",
+        "severity": "sev1_critical",
+        "customer_domain": tenant_a.domain,
+        "existing_issue_number": None,
+        "issue_title": "SEV1: Enterprise outage",
+        "issue_body": "Enterprise customers hitting 500 errors.",
+        "slack_summary": "[sev1_critical] Enterprise outage on core platform",
+        "reasoning": "Enterprise tier + production outage.",
+    }
 
-            def _mcp_factory(url: str, headers: dict[str, str]) -> httpx2.AsyncClient:
-                base = "http://crm-mcp" if "crm-mcp" in url else "http://gh-slack-mcp"
-                return httpx2.AsyncClient(
-                    transport=transports[url],
-                    base_url=base,
-                    headers=headers,
-                )
-
-            with respx.mock(assert_all_called=True) as mock_http:
-                mock_http.post("https://api.openai.com/v1/chat/completions").mock(
-                    return_value=httpx.Response(
-                        200,
+    async with open_inprocess_mcp_harness() as (mcp_caller, _):
+        with respx.mock(assert_all_called=True) as mock_http:
+            mock_http.post("https://api.openai.com/v1/chat/completions").mock(
+                return_value=openai_json_response(decision_payload, prompt_tokens=120, completion_tokens=55)
+            )
+            mock_http.get("https://api.github.com/search/issues").mock(
+                return_value=httpx.Response(200, json={"items": []})
+            )
+            gh_create_route = mock_http.post(
+                "https://api.github.com/repos/acme-cloud/core-platform/issues"
+            ).mock(
+                side_effect=[
+                    httpx.Response(
+                        201,
                         json={
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": json.dumps(decision_payload),
-                                    }
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 120, "completion_tokens": 55},
+                            "number": 4201,
+                            "title": "SEV1: Enterprise outage",
+                            "html_url": "https://github.com/acme-cloud/core-platform/issues/4201",
                         },
-                    )
-                )
-                mock_http.get("https://api.github.com/search/issues").mock(
-                    return_value=httpx.Response(200, json={"items": []})
-                )
-                gh_create_route = mock_http.post(
-                    "https://api.github.com/repos/acme-cloud/core-platform/issues"
-                ).mock(
-                    side_effect=[
-                        httpx.Response(
-                            201,
-                            json={
-                                "number": 4201,
-                                "title": "SEV1: Enterprise outage",
-                                "html_url": "https://github.com/acme-cloud/core-platform/issues/4201",
-                            },
-                        ),
-                        httpx.Response(
-                            201,
-                            json={
-                                "number": 4202,
-                                "title": "SEV1: Enterprise outage",
-                                "html_url": "https://github.com/acme-cloud/core-platform/issues/4202",
-                            },
-                        ),
-                    ]
-                )
-                slack_route = mock_http.post("https://slack.com/api/chat.postMessage").mock(
-                    side_effect=[
-                        # Run 1: storm_event succeeds
-                        httpx.Response(200, json={"ok": True, "ts": "1700000001.000100"}),
-                        # Run 2 attempt 1: crash_event Slack fails fast on 401 after GitHub 201 succeeded
-                        httpx.Response(401, json={"ok": False, "error": "invalid_auth"}),
-                        # Run 2 attempt 2: crash_event Slack recovers on retry without re-creating GH issue
-                        httpx.Response(200, json={"ok": True, "ts": "1700000002.000200"}),
-                    ]
-                )
+                    ),
+                    httpx.Response(
+                        201,
+                        json={
+                            "number": 4202,
+                            "title": "SEV1: Enterprise outage",
+                            "html_url": "https://github.com/acme-cloud/core-platform/issues/4202",
+                        },
+                    ),
+                ]
+            )
+            slack_route = mock_http.post("https://slack.com/api/chat.postMessage").mock(
+                side_effect=[
+                    httpx.Response(200, json={"ok": True, "ts": "1700000001.000100"}),
+                    httpx.Response(401, json={"ok": False, "error": "invalid_auth"}),
+                    httpx.Response(200, json={"ok": True, "ts": "1700000002.000200"}),
+                ]
+            )
 
-                async with httpx.AsyncClient() as llm_http:
-                    agent = EscalationAgent(
-                        settings=settings,
-                        mcp_caller=StreamableMCPCaller(http_client_factory=_mcp_factory),
-                        llm_router=LLMRouter(settings=settings, http_client=llm_http),
-                    )
-                    # Process storm event from enqueued job
-                    enqueued_evt_id = UUID(arq_pool.enqueued_jobs[0][1][0])
-                    assert enqueued_evt_id == storm_event_id
-                    storm_res = await execute_webhook_event(
-                        enqueued_evt_id, tenant_a.org_id, attempt=1, agent=agent
-                    )
-                    assert storm_res["executed_actions"] == ["create_issue", "slack_alert"]
-                    assert gh_create_route.call_count == 1
+            async with httpx.AsyncClient() as llm_http:
+                agent = EscalationAgent(
+                    settings=settings,
+                    mcp_caller=mcp_caller,
+                    llm_router=LLMRouter(settings=settings, http_client=llm_http),
+                )
+                enqueued_evt_id = UUID(arq_pool.enqueued_jobs[0][1][0])
+                assert enqueued_evt_id == storm_event_id
+                storm_res = await execute_webhook_event(
+                    enqueued_evt_id, tenant_a.org_id, attempt=1, agent=agent
+                )
+                assert storm_res["executed_actions"] == ["create_issue", "slack_alert"]
+                assert gh_create_route.call_count == 1
 
-                    # Crash attempt 1 after GitHub issue creation succeeds and Slack fails
-                    try:
-                        await execute_webhook_event(
-                            crash_event_id, tenant_a.org_id, attempt=1, agent=agent
+                try:
+                    await execute_webhook_event(
+                        crash_event_id, tenant_a.org_id, attempt=1, agent=agent
+                    )
+                except* RuntimeError:
+                    pass
+                else:
+                    pytest.fail("Expected RuntimeError when Slack returns 401")
+
+                assert gh_create_route.call_count == 2
+
+                async with tenant_session(tenant_a.org_id) as session:
+                    mid_actions = (
+                        await session.execute(
+                            select(OutboundAction).where(
+                                OutboundAction.org_id == tenant_a.org_id,
+                                OutboundAction.event_id == crash_event_id,
+                            )
                         )
-                    except* RuntimeError:
-                        pass
-                    else:
-                        pytest.fail("Expected RuntimeError when Slack fails with 401")
+                    ).scalars().all()
+                by_type = {a.action_type: a for a in mid_actions}
+                assert by_type["create_issue"].status == ActionStatus.COMPLETED
+                assert by_type["create_issue"].response_payload["issue_number"] == 4202
+                assert by_type["slack_alert"].status == ActionStatus.FAILED
 
-                    assert gh_create_route.call_count == 2
+                recovered = await execute_webhook_event(
+                    crash_event_id, tenant_a.org_id, attempt=2, agent=agent
+                )
+                assert recovered["deduplicated_actions"] == ["create_issue"]
+                assert recovered["executed_actions"] == ["slack_alert"]
+                assert gh_create_route.call_count == 2
+                assert slack_route.call_count == 3
 
-                    async with tenant_session(tenant_a.org_id) as session:
-                        mid_actions = (
-                            await session.execute(
-                                select(OutboundAction).where(
-                                    OutboundAction.org_id == tenant_a.org_id,
-                                    OutboundAction.event_id == crash_event_id,
-                                )
+                async with tenant_session(tenant_a.org_id) as session:
+                    runs = (
+                        await session.execute(
+                            select(AgentRun)
+                            .where(
+                                AgentRun.org_id == tenant_a.org_id,
+                                AgentRun.webhook_event_id == crash_event_id,
                             )
-                        ).scalars().all()
-                    by_type = {a.action_type: a for a in mid_actions}
-                    assert by_type["create_issue"].status == "completed"
-                    assert by_type["create_issue"].response_payload["issue_number"] == 4202
-                    assert by_type["slack_alert"].status == "failed"
-
-                    # Retry attempt 2: 0 extra GitHub calls, 1 recovery Slack post
-                    recovered = await execute_webhook_event(
-                        crash_event_id, tenant_a.org_id, attempt=2, agent=agent
-                    )
-                    assert recovered["deduplicated_actions"] == ["create_issue"]
-                    assert recovered["executed_actions"] == ["slack_alert"]
-                    assert gh_create_route.call_count == 2
-                    assert slack_route.call_count == 3
-
-                    async with tenant_session(tenant_a.org_id) as session:
-                        run_row = (
-                            await session.execute(
-                                select(AgentRun)
-                                .where(
-                                    AgentRun.org_id == tenant_a.org_id,
-                                    AgentRun.webhook_event_id == crash_event_id,
-                                )
-                                .order_by(AgentRun.attempt_count.desc())
-                                .limit(1)
-                            )
-                        ).scalar_one()
-                    assert run_row.status == "succeeded"
-                    assert run_row.attempt_count == 2
-    finally:
-        monkeypatch.undo()
-        get_settings.cache_clear()
+                            .order_by(AgentRun.attempt_count.asc())
+                        )
+                    ).scalars().all()
+                assert [r.status for r in runs] == [RunStatus.FAILED, RunStatus.SUCCEEDED]
+                assert runs[-1].attempt_count == 2

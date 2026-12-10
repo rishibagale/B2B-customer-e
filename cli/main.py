@@ -16,8 +16,18 @@ from sqlalchemy import select
 
 from core.config import get_settings
 from core.database import admin_session, dialect_insert, dispose_engines
-from core.models import AgentRun, ApiKey, Customer, CustomerTier, Organization, WebhookEvent
+from core.models import (
+    AgentRun,
+    ApiKey,
+    Customer,
+    CustomerTier,
+    EventStatus,
+    Organization,
+    RunStatus,
+    WebhookEvent,
+)
 from core.security import compute_email_hmac_signature, compute_slack_signature, generate_api_key
+from worker.tasks import prepare_run_for_replay
 
 app = typer.Typer(
     name="escalation-cli",
@@ -201,9 +211,9 @@ async def _seed_demo_async() -> list[tuple[str, str, str, str]]:
                             "body": "Seeded DLQ incident ready to test replay-dlq.",
                         },
                         signature_verified=True,
-                        status="dlq",
+                        status=EventStatus.DLQ,
                         attempt_count=3,
-                        last_error="Simulated upstream 503 exhaustion during demo seed",
+                        last_error="Upstream 503 timeout exhausted worker retries",
                     )
                 )
                 await session.flush()
@@ -212,12 +222,12 @@ async def _seed_demo_async() -> list[tuple[str, str, str, str]]:
                         id=uuid4(),
                         org_id=org.id,
                         webhook_event_id=dlq_evt_id,
-                        status="dlq",
+                        status=RunStatus.DLQ,
                         model_used="gpt-4o-mini",
                         action_taken="pending",
                         attempt_count=3,
                         latency_ms=412.5,
-                        last_error="Simulated upstream 503 exhaustion during demo seed",
+                        last_error="Upstream 503 timeout exhausted worker retries",
                     )
                 )
 
@@ -408,7 +418,7 @@ async def _replay_dlq_async(org_slug: str, run_id: str | None) -> list[str]:
         if org is None:
             raise typer.BadParameter(f"Unknown org_slug: {org_slug}")
 
-        stmt = select(AgentRun).where(AgentRun.org_id == org.id, AgentRun.status == "dlq")
+        stmt = select(AgentRun).where(AgentRun.org_id == org.id, AgentRun.status == RunStatus.DLQ)
         if run_id:
             stmt = stmt.where(AgentRun.id == UUID(run_id))
         runs = (await session.execute(stmt)).scalars().all()
@@ -422,10 +432,7 @@ async def _replay_dlq_async(org_slug: str, run_id: str | None) -> list[str]:
                     )
                 )
             ).scalar_one()
-            run.status = "queued"
-            run.last_error = None
-            evt.status = "queued"
-            evt.last_error = None
+            prepare_run_for_replay(run, evt)
             to_enqueue.append((str(evt.id), str(org.id)))
 
     if to_enqueue:

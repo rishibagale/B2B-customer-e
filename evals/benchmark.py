@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from core.config import get_settings
-from core.resilience import LLMRouter, rule_based_triage
+from core.resilience import LLMRouter
 from core.schemas import (
     CustomerContext,
     EvalBenchmarkSummary,
@@ -20,6 +20,7 @@ from core.schemas import (
     NormalizedEscalationEvent,
     TriageDecision,
 )
+from core.triage_rules import rule_based_triage
 from worker.agent import wrap_untrusted_message
 
 DATASET_PATH = Path(__file__).resolve().parent / "dataset.jsonl"
@@ -125,7 +126,7 @@ async def run_benchmark(mode: str = "auto") -> EvalBenchmarkSummary:
 
     total = max(len(results), 1)
     latencies = sorted(r.latency_ms for r in results)
-    summary = EvalBenchmarkSummary(
+    return EvalBenchmarkSummary(
         mode=mode,
         total_cases=len(results),
         action_accuracy=round(sum(1 for r in results if r.action_correct) / total, 4),
@@ -136,7 +137,6 @@ async def run_benchmark(mode: str = "auto") -> EvalBenchmarkSummary:
         total_cost_usd=round(sum(r.cost_usd for r in results), 6),
         results=results,
     )
-    return summary
 
 
 def main() -> None:

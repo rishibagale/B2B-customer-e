@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 ORM models with cross-dialect support for PostgreSQL RLS and SQLite tests."""
+"""SQLAlchemy models and finite state enums for tenant data, events, runs, and ledger rows."""
 
 import enum
 from datetime import datetime
@@ -28,20 +28,54 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 JSONBCompat = JSON().with_variant(JSONB(), "postgresql")
 
 
-class CustomerTier(str, enum.Enum):
-    """Contract tier governing customer SLA and escalation priority."""
+class CustomerTier(enum.StrEnum):
+    """Contract tier governing customer SLA and escalation routing."""
 
     ENTERPRISE = "enterprise"
     GROWTH = "growth"
     STARTER = "starter"
 
 
+class EventStatus(enum.StrEnum):
+    """Lifecycle states of an ingested webhook_events record."""
+
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    SUCCEEDED = "succeeded"
+    FALLBACK_TRIAGED = "fallback_triaged"
+    DLQ = "dlq"
+
+
+class RunStatus(enum.StrEnum):
+    """Lifecycle states of a worker triage attempt in agent_runs."""
+
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    SUCCEEDED = "succeeded"
+    FALLBACK_TRIAGED = "fallback_triaged"
+    FAILED = "failed"
+    DLQ = "dlq"
+
+
+class ActionStatus(enum.StrEnum):
+    """Ledger states guarding idempotent outbound mutations."""
+
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+REPLAYABLE_RUN_STATUSES: frozenset[str] = frozenset(
+    {RunStatus.DLQ, RunStatus.FALLBACK_TRIAGED, RunStatus.FAILED}
+)
+
+
 class Base(DeclarativeBase):
-    """Shared declarative base for all ORM models."""
+    """Shared declarative base for ORM models."""
 
 
 class Organization(Base):
-    """B2B customer tenant."""
+    """Top-level tenant boundary."""
 
     __tablename__ = "organizations"
 
@@ -58,13 +92,16 @@ class Organization(Base):
 
 
 class ApiKey(Base):
-    """Tenant-scoped API key stored exclusively as a SHA-256 hash."""
+    """Tenant API key persisted only as a SHA-256 digest."""
 
     __tablename__ = "api_keys"
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     org_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False, default="default")
     key_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -79,7 +116,7 @@ class ApiKey(Base):
 
 
 class Customer(Base):
-    """Tenant-scoped B2B customer contract profile with SLA and escalation routing targets."""
+    """Customer contract profile storing tier, ARR, SLA window, and routing targets."""
 
     __tablename__ = "customers"
     __table_args__ = (
@@ -115,31 +152,8 @@ class Customer(Base):
     )
 
 
-class CustomerAccount(Base):
-    """Tenant-scoped B2B CRM account profile queried by CRM MCP server."""
-
-    __tablename__ = "customer_accounts"
-    __table_args__ = (
-        UniqueConstraint("org_id", "domain", name="uq_customer_org_domain"),
-    )
-
-    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
-    org_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
-    company_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    tier: Mapped[str] = mapped_column(String(40), nullable=False, default="starter")
-    arr_usd: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    sla_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
-    owner_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-
-
 class WebhookEvent(Base):
-    """Deduplicated inbound webhook event queued for async worker processing."""
+    """Deduplicated inbound Slack or Email event queued for worker execution."""
 
     __tablename__ = "webhook_events"
     __table_args__ = (
@@ -149,13 +163,16 @@ class WebhookEvent(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     org_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     provider_event_id: Mapped[str] = mapped_column(String(255), nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONBCompat, nullable=False)
     signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=EventStatus.QUEUED)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(
@@ -165,7 +182,7 @@ class WebhookEvent(Base):
 
 
 class OutboundAction(Base):
-    """Idempotency ledger guarding external side effects (GitHub issues, comments, Slack alerts)."""
+    """Ledger enforcing at-most-once execution for GitHub and Slack mutations."""
 
     __tablename__ = "outbound_actions"
     __table_args__ = (
@@ -174,15 +191,21 @@ class OutboundAction(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     org_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     event_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("webhook_events.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("webhook_events.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     action_type: Mapped[str] = mapped_column(String(64), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     target_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="in_progress")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=ActionStatus.IN_PROGRESS)
     response_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONBCompat, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -193,7 +216,7 @@ class OutboundAction(Base):
 
 
 class AgentRun(Base):
-    """Execution telemetry and triage audit record per worker attempt."""
+    """Per-attempt triage trace capturing model metrics, MCP tool calls, and errors."""
 
     __tablename__ = "agent_runs"
     __table_args__ = (
@@ -202,12 +225,18 @@ class AgentRun(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     org_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     webhook_event_id: Mapped[UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("webhook_events.id", ondelete="CASCADE"), nullable=False, index=True
+        Uuid(as_uuid=True),
+        ForeignKey("webhook_events.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="processing")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default=RunStatus.PROCESSING)
     model_used: Mapped[str] = mapped_column(String(120), nullable=False, default="pending")
     action_taken: Mapped[str] = mapped_column(String(64), nullable=False, default="pending")
     decision_json: Mapped[dict[str, Any] | None] = mapped_column(JSONBCompat, nullable=True)

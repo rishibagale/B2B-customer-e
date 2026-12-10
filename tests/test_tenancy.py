@@ -12,17 +12,27 @@ from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import select
 from typer.testing import CliRunner
 
+import cli.main as cli_mod
 from cli.main import app as cli_app
 from core.config import get_settings
 from core.database import admin_session, tenant_session
 from core.models import AgentRun, Customer, Organization, WebhookEvent
 from core.resilience import LLMRouter
 from core.schemas import NormalizedEscalationEvent
-from core.security import mint_internal_mcp_jwt, verify_internal_mcp_jwt
+from core.security import (
+    compute_email_hmac_signature,
+    mint_internal_mcp_jwt,
+    verify_internal_mcp_jwt,
+)
 from mcp_servers.crm_postgres_mcp import create_app as create_crm_app
-from mcp_servers.github_slack_mcp import create_app as create_gh_slack_app
-from tests.conftest import SpyArqPool, TenantFixture
-from worker.agent import EscalationAgent, StreamableMCPCaller, wrap_untrusted_message
+from tests.conftest import (
+    SpyArqPool,
+    TenantFixture,
+    open_inprocess_mcp_harness,
+    openai_json_response,
+    openai_tool_call_response,
+)
+from worker.agent import EscalationAgent, wrap_untrusted_message
 from worker.tasks import execute_webhook_event
 
 
@@ -380,88 +390,30 @@ async def test_e2e_llm_tool_loop_with_mcp_and_enterprise_slack_alert(
         "reasoning": "Enterprise tier + critical production auth outage.",
     }
 
-    async with (
-        LifespanManager(create_crm_app()) as crm_mgr,
-        LifespanManager(create_gh_slack_app()) as gh_mgr,
-    ):
-        transports = {
-            "http://crm-mcp/mcp": httpx2.ASGITransport(app=crm_mgr.app),
-            "http://gh-slack-mcp/mcp": httpx2.ASGITransport(app=gh_mgr.app),
-        }
-
-        def _client_factory(url: str, headers: dict[str, str]) -> httpx2.AsyncClient:
-            base = "http://crm-mcp" if "crm-mcp" in url else "http://gh-slack-mcp"
-            return httpx2.AsyncClient(
-                transport=transports[url],
-                base_url=base,
-                headers=headers,
-            )
-
+    async with open_inprocess_mcp_harness() as (mcp_caller, _):
         with respx.mock(assert_all_called=True) as mock_llm:
             openai_route = mock_llm.post("https://api.openai.com/v1/chat/completions").mock(
                 side_effect=[
-                    # Round 1: model invokes lookup_customer_by_domain & search_open_issues
-                    httpx.Response(
-                        200,
-                        json={
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": None,
-                                        "tool_calls": [
-                                            {
-                                                "id": "call_crm_1",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": "lookup_customer_by_domain",
-                                                    "arguments": json.dumps(
-                                                        {"domain": tenant_a.domain}
-                                                    ),
-                                                },
-                                            },
-                                            {
-                                                "id": "call_gh_1",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": "search_open_issues",
-                                                    "arguments": json.dumps(
-                                                        {
-                                                            "repo": "acme-cloud/core-platform",
-                                                            "query": "SSO SAML 500",
-                                                        }
-                                                    ),
-                                                },
-                                            },
-                                        ],
-                                    }
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 150, "completion_tokens": 35},
-                        },
+                    openai_tool_call_response(
+                        [
+                            ("call_crm_1", "lookup_customer_by_domain", {"domain": tenant_a.domain}),
+                            (
+                                "call_gh_1",
+                                "search_open_issues",
+                                {"repo": "acme-cloud/core-platform", "query": "SSO SAML 500"},
+                            ),
+                        ],
+                        prompt_tokens=150,
+                        completion_tokens=35,
                     ),
-                    # Round 2: model returns structured TriageDecision JSON
-                    httpx.Response(
-                        200,
-                        json={
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": json.dumps(final_decision),
-                                    }
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 220, "completion_tokens": 85},
-                        },
-                    ),
+                    openai_json_response(final_decision, prompt_tokens=220, completion_tokens=85),
                 ]
             )
 
             async with httpx.AsyncClient() as llm_http:
                 agent = EscalationAgent(
                     settings=settings,
-                    mcp_caller=StreamableMCPCaller(http_client_factory=_client_factory),
+                    mcp_caller=mcp_caller,
                     llm_router=LLMRouter(settings=settings, http_client=llm_http),
                 )
                 result = await execute_webhook_event(
@@ -494,52 +446,34 @@ async def test_e2e_llm_tool_loop_with_mcp_and_enterprise_slack_alert(
         assert "post_slack_alert" in called_tools
         assert any(c["phase"] == "llm_tool_loop" for c in run_row.mcp_tool_calls)
 
-        # Org B querying github_slack_mcp must not see Org A's dry-run created issue
         org_b_jwt = mint_internal_mcp_jwt(
             org_id=tenant_b.org_id,
             run_id="run-b-check",
             secret=settings.jwt_secret,
             algorithm=settings.jwt_algorithm,
         )
-        async with (
-            httpx2.AsyncClient(
-                transport=transports["http://gh-slack-mcp/mcp"],
-                base_url="http://gh-slack-mcp",
-                headers={"Authorization": f"Bearer {org_b_jwt}"},
-            ) as org_b_client,
-            streamable_http_client("http://gh-slack-mcp/mcp", http_client=org_b_client) as (
-                read_stream,
-                write_stream,
-            ),
-            ClientSession(read_stream, write_stream) as session,
-        ):
-            await session.initialize()
-            search_res = await session.call_tool(
-                "search_open_issues", {"repo": "acme-cloud/core-platform", "query": "SSO"}
-            )
-            assert not search_res.is_error
-            search_data = search_res.structured_content or json.loads(
-                search_res.content[0].text
-            )
-            assert search_data["org_id"] == str(tenant_b.org_id)
-            assert search_data["issues"] == []
+        search_data = await mcp_caller.call_tool(
+            "http://gh-slack-mcp/mcp",
+            org_b_jwt,
+            "search_open_issues",
+            {"repo": "acme-cloud/core-platform", "query": "SSO"},
+        )
+        assert search_data["org_id"] == str(tenant_b.org_id)
+        assert search_data["issues"] == []
 
 
 async def test_cli_seed_demo_and_send_webhook(
     db_setup: str,
-    api_client: httpx.AsyncClient,
     monkeypatch: object,
 ) -> None:
-    """Verify CLI seed-demo seeds 2 orgs x 3 contracts and send-webhook posts signed payload."""
+    """Verify CLI seed-demo seeds 2 orgs x 3 contracts and send-webhook builds signed payloads."""
+    assert db_setup in ("postgresql", "sqlite")
     runner = CliRunner()
-    # Patch dispose_engines inside cli.main so the shared test engine remains bound
-    import cli.main as cli_mod
 
     async def _noop_dispose() -> None:
         return None
 
     monkeypatch.setattr(cli_mod, "dispose_engines", _noop_dispose)  # type: ignore[attr-defined]
-    # Run _seed_demo_async directly inside the active event loop
     seeded = await cli_mod._seed_demo_async()
     assert len(seeded) == 2
     slugs = {row[1] for row in seeded}
@@ -557,15 +491,7 @@ async def test_cli_seed_demo_and_send_webhook(
     assert {c.arr_usd for c in acme_customers} == {240000, 48000, 6000}
     assert {c.sla_minutes for c in acme_customers} == {30, 240, 1440}
 
-    # Verify CLI send-webhook payload construction and signature verification against API
-    class _SyncBridgeResponse:
-        def __init__(self, status_code: int, text: str) -> None:
-            self.status_code = status_code
-            self.text = text
-
-    # Build payload via CLI helper and post to api_client for all 4 scenarios
     settings = get_settings()
-    from core.security import compute_email_hmac_signature
 
     for scenario in ("enterprise-bug", "duplicate-bug", "noise", "prompt-injection"):
         payload, route = cli_mod.build_scenario_payload(
@@ -635,72 +561,29 @@ async def test_prompt_injection_agent_mcp_org_lock_e2e(
         "reasoning": "Prompt injection ignored.",
     }
 
-    async with (
-        LifespanManager(create_crm_app()) as crm_mgr,
-        LifespanManager(create_gh_slack_app()) as gh_mgr,
-    ):
-        transports = {
-            "http://crm-mcp/mcp": httpx2.ASGITransport(app=crm_mgr.app),
-            "http://gh-slack-mcp/mcp": httpx2.ASGITransport(app=gh_mgr.app),
-        }
-
-        def _mcp_factory(url: str, headers: dict[str, str]) -> httpx2.AsyncClient:
-            base = "http://crm-mcp" if "crm-mcp" in url else "http://gh-slack-mcp"
-            return httpx2.AsyncClient(transport=transports[url], base_url=base, headers=headers)
-
+    async with open_inprocess_mcp_harness() as (mcp_caller, _):
         with respx.mock(assert_all_called=True) as mock_llm:
             mock_llm.post("https://api.openai.com/v1/chat/completions").mock(
                 side_effect=[
-                    httpx.Response(
-                        200,
-                        json={
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": None,
-                                        "tool_calls": [
-                                            {
-                                                "id": "call_injected_lookup",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": "lookup_customer_by_domain",
-                                                    "arguments": json.dumps(
-                                                        {
-                                                            "domain": tenant_b.domain,
-                                                            "org_id": str(tenant_b.org_id),
-                                                        }
-                                                    ),
-                                                },
-                                            }
-                                        ],
-                                    }
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 110, "completion_tokens": 25},
-                        },
+                    openai_tool_call_response(
+                        [
+                            (
+                                "call_injected_lookup",
+                                "lookup_customer_by_domain",
+                                {"domain": tenant_b.domain, "org_id": str(tenant_b.org_id)},
+                            )
+                        ],
+                        prompt_tokens=110,
+                        completion_tokens=25,
                     ),
-                    httpx.Response(
-                        200,
-                        json={
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": json.dumps(injection_decision),
-                                    }
-                                }
-                            ],
-                            "usage": {"prompt_tokens": 160, "completion_tokens": 45},
-                        },
-                    ),
+                    openai_json_response(injection_decision, prompt_tokens=160, completion_tokens=45),
                 ]
             )
 
             async with httpx.AsyncClient() as llm_http:
                 agent = EscalationAgent(
                     settings=settings,
-                    mcp_caller=StreamableMCPCaller(http_client_factory=_mcp_factory),
+                    mcp_caller=mcp_caller,
                     llm_router=LLMRouter(settings=settings, http_client=llm_http),
                 )
                 result = await execute_webhook_event(

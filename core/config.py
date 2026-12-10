@@ -1,4 +1,4 @@
-"""Application configuration powered by Pydantic Settings."""
+"""Environment-backed runtime configuration."""
 
 from functools import lru_cache
 from typing import Literal
@@ -60,9 +60,8 @@ class Settings(BaseSettings):
     crm_mcp_url: str = Field(default="http://localhost:8001/mcp")
     github_slack_mcp_url: str = Field(default="http://localhost:8002/mcp")
 
-    # Outbound Connector Alternates & Dry-Run Mode
+    # Connector & Dry-Run Mode
     dry_run: bool = Field(default=True)
-    integration_mode: Literal["auto", "live", "webhook", "sandbox"] = Field(default="auto")
     github_token: str = Field(default="")
     github_default_repo: str = Field(default="acme-org/support-escalations")
     slack_bot_token: str = Field(default="")
@@ -70,9 +69,15 @@ class Settings(BaseSettings):
     fallback_slack_channel: str = Field(default="#triage-fallback")
     fallback_alert_webhook_url: str = Field(default="")
 
-    # Worker Retry / DLQ Policy (10s, 30s, 90s)
+    # Worker Retry & DLQ Policy
     worker_max_tries: int = Field(default=3, ge=1, le=10)
     worker_retry_delays_seconds: tuple[int, ...] = Field(default=(10, 30, 90))
+
+    def retry_delay_for(self, attempt: int) -> float:
+        """Return backoff delay in seconds for a 1-indexed job attempt."""
+        delays = self.worker_retry_delays_seconds
+        index = min(max(attempt - 1, 0), len(delays) - 1)
+        return float(delays[index])
 
     def arq_redis_settings(self) -> RedisSettings:
         """Parse ``redis_url`` into an ``arq.connections.RedisSettings`` instance."""

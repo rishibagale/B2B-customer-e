@@ -1,4 +1,4 @@
-"""HMAC-verified, deduplicated webhook ingestion routes for Slack and Email."""
+"""Webhook ingestion routes for Slack and Email."""
 
 import json
 import logging
@@ -12,7 +12,7 @@ from sqlalchemy import select
 from api.deps import ArqPoolDep, TenantContext, TenantDep
 from core.config import get_settings
 from core.database import dialect_insert, tenant_session
-from core.models import WebhookEvent
+from core.models import EventStatus, WebhookEvent
 from core.schemas import EmailWebhookPayload, SlackWebhookPayload, WebhookAcceptedResponse
 from core.security import sanitize_payload_tree, verify_email_hmac_signature, verify_slack_signature
 
@@ -24,17 +24,13 @@ _STATUS_PAYLOAD_TOO_LARGE = 413
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
-    """Read request body while strictly enforcing the max payload size."""
+    """Stream request bytes while enforcing the configured payload size cap."""
     content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > max_bytes:
-                raise HTTPException(
-                    status_code=_STATUS_PAYLOAD_TOO_LARGE,
-                    detail=f"Webhook payload exceeds maximum size of {max_bytes} bytes",
-                )
-        except ValueError:
-            pass
+    if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+        raise HTTPException(
+            status_code=_STATUS_PAYLOAD_TOO_LARGE,
+            detail=f"Webhook payload exceeds maximum size of {max_bytes} bytes",
+        )
 
     chunks: list[bytes] = []
     total_bytes = 0
@@ -57,7 +53,6 @@ async def _persist_and_enqueue(
     provider_event_id: str,
     payload: dict[str, Any],
 ) -> WebhookAcceptedResponse:
-    """Atomically deduplicate inbound webhook events and enqueue arq job once."""
     inserted_id = None
     existing_id = None
 
@@ -71,7 +66,7 @@ async def _persist_and_enqueue(
                 provider_event_id=provider_event_id,
                 payload=payload,
                 signature_verified=True,
-                status="queued",
+                status=EventStatus.QUEUED,
                 attempt_count=0,
             )
             .on_conflict_do_nothing(
@@ -90,7 +85,7 @@ async def _persist_and_enqueue(
                         WebhookEvent.provider_event_id == provider_event_id,
                     )
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
 
     if inserted_id is not None:
         await arq_pool.enqueue_job(
@@ -105,7 +100,11 @@ async def _persist_and_enqueue(
             deduplicated=False,
         )
 
-    assert existing_id is not None
+    if existing_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to resolve existing webhook event after conflict",
+        )
     return WebhookAcceptedResponse(
         status="duplicate_ignored",
         event_id=existing_id,
@@ -171,7 +170,6 @@ async def ingest_slack_webhook(
 @router.post(
     "/email",
     status_code=status.HTTP_202_ACCEPTED,
-    response_model=WebhookAcceptedResponse,
 )
 async def ingest_email_webhook(
     request: Request,

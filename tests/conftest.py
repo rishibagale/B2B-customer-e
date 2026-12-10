@@ -1,7 +1,9 @@
-"""Shared async DB, Redis/arq, and HTTP client fixtures supporting Postgres RLS and SQLite fallback."""
+"""Shared pytest fixtures for isolated tenants, ASGI MCP servers, and queue spies."""
 
+import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -9,6 +11,7 @@ from uuid import UUID, uuid4
 
 import fakeredis.aioredis
 import httpx
+import httpx2  # Keeps internal ASGI MCP calls separate from respx hooks on httpx.
 import pytest
 from arq import create_pool
 from arq.connections import RedisSettings
@@ -16,14 +19,18 @@ from asgi_lifespan import LifespanManager
 from sqlalchemy import delete
 
 from api.main import app as fastapi_app
+from core.config import get_settings
 from core.database import admin_session, configure_engines, dispose_engines, get_app_engine
 from core.models import ApiKey, Base, Customer, CustomerTier, Organization
 from core.security import generate_api_key
+from mcp_servers.crm_postgres_mcp import create_app as create_crm_app
+from mcp_servers.github_slack_mcp import create_app as create_gh_slack_app
+from worker.agent import StreamableMCPCaller
 
 
 @dataclass
 class TenantFixture:
-    """Isolated test organization with API key and customer domain."""
+    """Provisioned organization fixture for tenant isolation tests."""
 
     org_id: UUID
     slug: str
@@ -32,7 +39,7 @@ class TenantFixture:
 
 
 class SpyArqPool:
-    """Wraps either a real ArqRedis pool or FakeRedis to record enqueued jobs cleanly."""
+    """Wraps a real or fake Redis pool and records every enqueued job."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -53,6 +60,90 @@ class SpyArqPool:
         await self._inner.aclose()
 
 
+def openai_json_response(
+    content_obj: dict[str, Any],
+    *,
+    prompt_tokens: int = 120,
+    completion_tokens: int = 50,
+) -> httpx.Response:
+    """Build an OpenAI-compatible 200 chat completion response."""
+    return httpx.Response(
+        200,
+        json={
+            "choices": [{"message": {"role": "assistant", "content": json.dumps(content_obj)}}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+        },
+    )
+
+
+def openai_tool_call_response(
+    tool_calls: list[tuple[str, str, dict[str, Any]]],
+    *,
+    prompt_tokens: int = 150,
+    completion_tokens: int = 35,
+) -> httpx.Response:
+    """Build an OpenAI-compatible 200 tool-calling response."""
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(args)},
+                            }
+                            for call_id, name, args in tool_calls
+                        ],
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+        },
+    )
+
+
+def anthropic_json_response(
+    content_obj: dict[str, Any],
+    *,
+    input_tokens: int = 110,
+    output_tokens: int = 50,
+) -> httpx.Response:
+    """Build an Anthropic 200 messages response."""
+    return httpx.Response(
+        200,
+        json={
+            "content": [{"type": "text", "text": json.dumps(content_obj)}],
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+        },
+    )
+
+
+@asynccontextmanager
+async def open_inprocess_mcp_harness() -> AsyncIterator[
+    tuple[StreamableMCPCaller, Callable[[str, dict[str, str]], httpx2.AsyncClient]]
+]:
+    """Mount fresh ASGI instances of CRM and GitHub/Slack MCP servers for one test."""
+    async with (
+        LifespanManager(create_crm_app()) as crm_mgr,
+        LifespanManager(create_gh_slack_app()) as gh_mgr,
+    ):
+        transports = {
+            "http://crm-mcp/mcp": httpx2.ASGITransport(app=crm_mgr.app),
+            "http://gh-slack-mcp/mcp": httpx2.ASGITransport(app=gh_mgr.app),
+        }
+
+        def _client_factory(url: str, headers: dict[str, str]) -> httpx2.AsyncClient:
+            base = "http://crm-mcp" if "crm-mcp" in url else "http://gh-slack-mcp"
+            return httpx2.AsyncClient(transport=transports[url], base_url=base, headers=headers)
+
+        yield StreamableMCPCaller(http_client_factory=_client_factory), _client_factory
+
+
 def _parse_redis_settings(redis_url: str) -> RedisSettings:
     parsed = urlparse(redis_url)
     return RedisSettings(
@@ -66,7 +157,7 @@ def _parse_redis_settings(redis_url: str) -> RedisSettings:
 
 @pytest.fixture
 async def db_setup(tmp_path: Any) -> AsyncIterator[str]:
-    """Configure async DB engine: live PostgreSQL RLS when TEST_DATABASE_URL is set, else aiosqlite."""
+    """Configure async DB engine using live Postgres RLS when provided, else aiosqlite."""
     test_db_url = os.getenv("TEST_DATABASE_URL")
     test_admin_url = os.getenv("TEST_DATABASE_ADMIN_URL")
 
@@ -89,11 +180,11 @@ async def db_setup(tmp_path: Any) -> AsyncIterator[str]:
 async def arq_pool() -> AsyncIterator[SpyArqPool]:
     """Provide real Redis arq pool when TEST_REDIS_URL is set, else FakeRedis."""
     test_redis_url = os.getenv("TEST_REDIS_URL")
-    if test_redis_url:
-        inner = await create_pool(_parse_redis_settings(test_redis_url))
-    else:
-        inner = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
+    inner = (
+        await create_pool(_parse_redis_settings(test_redis_url))
+        if test_redis_url
+        else fakeredis.aioredis.FakeRedis(decode_responses=True)
+    )
     pool = SpyArqPool(inner)
     try:
         yield pool
@@ -103,7 +194,8 @@ async def arq_pool() -> AsyncIterator[SpyArqPool]:
 
 @pytest.fixture
 async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, TenantFixture]]:
-    """Provision two isolated organizations (Org A and Org B) and clean them up afterward."""
+    """Create two isolated test organizations and clean up afterward."""
+    assert db_setup in ("postgresql", "sqlite")
     suffix = uuid4().hex[:8]
     org_a_id = uuid4()
     org_b_id = uuid4()
@@ -178,7 +270,8 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
 async def api_client(
     db_setup: str, arq_pool: SpyArqPool
 ) -> AsyncIterator[httpx.AsyncClient]:
-    """HTTP client wired to FastAPI lifespan with configured DB and SpyArqPool."""
+    """Return AsyncClient wired to FastAPI lifespan with configured DB and SpyArqPool."""
+    assert db_setup in ("postgresql", "sqlite")
     fastapi_app.state.arq_pool = arq_pool
     try:
         async with LifespanManager(fastapi_app) as manager:
@@ -189,3 +282,17 @@ async def api_client(
                 yield client
     finally:
         fastapi_app.state.arq_pool = None
+
+
+@pytest.fixture
+def live_connector_env(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None] | Any:
+    """Configure DRY_RUN=false with test connector tokens and clear settings cache."""
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-test-token")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()

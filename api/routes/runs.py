@@ -1,4 +1,4 @@
-"""Tenant-isolated AgentRuns query and DLQ replay endpoints."""
+"""Tenant-scoped AgentRun queries and replay endpoints."""
 
 import math
 from typing import Annotated
@@ -9,8 +9,9 @@ from sqlalchemy import desc, select
 
 from api.deps import ArqPoolDep, TenantDep
 from core.database import tenant_session
-from core.models import AgentRun, WebhookEvent
+from core.models import AgentRun, RunStatus, WebhookEvent
 from core.schemas import AgentRunRead, ReplayResponse, RunsListResponse
+from worker.tasks import prepare_run_for_replay
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
@@ -89,7 +90,7 @@ async def fetch_tenant_runs_summary(
         joined_rows = (await session.execute(stmt)).all()
 
     latencies = sorted(float(r[1]) for r in all_metrics_rows if r[1] is not None and float(r[1]) > 0)
-    dlq_count = sum(1 for r in all_metrics_rows if r[0] == "dlq")
+    dlq_count = sum(1 for r in all_metrics_rows if r[0] == RunStatus.DLQ)
     total_cost = round(sum(float(r[2] or 0.0) for r in all_metrics_rows), 6)
 
     runs = [
@@ -107,14 +108,14 @@ async def fetch_tenant_runs_summary(
     )
 
 
-@router.get("", response_model=RunsListResponse)
+@router.get("")
 async def list_runs(
     tenant: TenantDep,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> RunsListResponse:
-    """List tenant-scoped AgentRun records and latency/cost telemetry."""
+    """List tenant-scoped triage runs and latency/cost aggregates."""
     return await fetch_tenant_runs_summary(
         org_id=tenant.org_id,
         status_filter=status_filter,
@@ -123,12 +124,12 @@ async def list_runs(
     )
 
 
-@router.get("/{run_id}", response_model=AgentRunRead)
+@router.get("/{run_id}")
 async def get_run(
     run_id: UUID,
     tenant: TenantDep,
 ) -> AgentRunRead:
-    """Fetch a single tenant-scoped AgentRun record, returning 404 across tenants."""
+    """Return a single triage run owned by the authenticated tenant."""
     async with tenant_session(tenant.org_id) as session:
         row = (
             await session.execute(
@@ -152,14 +153,13 @@ async def get_run(
 @router.post(
     "/{run_id}/replay",
     status_code=status.HTTP_202_ACCEPTED,
-    response_model=ReplayResponse,
 )
 async def replay_run(
     run_id: UUID,
     tenant: TenantDep,
     arq_pool: ArqPoolDep,
 ) -> ReplayResponse:
-    """Replay a DLQ or fallback-triaged run strictly within the authenticated tenant."""
+    """Re-enqueue a failed or fallback-triaged run into arq."""
     async with tenant_session(tenant.org_id) as session:
         run_row = (
             await session.execute(
@@ -174,11 +174,6 @@ async def replay_run(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Run not found",
             )
-        if run_row.status not in ("dlq", "fallback_triaged", "failed"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Only dlq/fallback_triaged runs can be replayed (current status={run_row.status})",
-            )
 
         event_row = (
             await session.execute(
@@ -188,11 +183,13 @@ async def replay_run(
                 )
             )
         ).scalar_one()
-        run_row.status = "queued"
-        run_row.last_error = None
-        event_row.status = "queued"
-        event_row.last_error = None
-        webhook_event_id = event_row.id
+        try:
+            webhook_event_id = prepare_run_for_replay(run_row, event_row)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
 
     await arq_pool.enqueue_job(
         "process_webhook_event",

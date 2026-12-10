@@ -1,4 +1,4 @@
-"""Cryptographic helpers for API keys, webhook HMAC signatures, and internal MCP JWTs."""
+"""API key hashing, webhook HMAC verification, internal MCP JWTs, and sanitization."""
 
 import hashlib
 import hmac

@@ -1,4 +1,4 @@
-"""Streamable HTTP MCP server exposing tenant-isolated CRM & escalation history lookups."""
+"""Streamable HTTP MCP server exposing tenant-scoped CRM and history lookup tools."""
 
 from typing import Any
 

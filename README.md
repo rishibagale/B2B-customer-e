@@ -46,7 +46,7 @@ B2B SaaS teams receive high-priority bug reports, outages, and SLA escalations a
 
 ### 1. Defense-in-Depth Multi-Tenancy
 - **Hashed API Keys (`sk_live_*`):** Tenant Bearer tokens are stored strictly as SHA-256 hashes in `api_keys` (`0001_initial.py`) and resolved on PostgreSQL through a `SECURITY DEFINER` function (`resolve_api_key(:key_hash)`).
-- **PostgreSQL Forced RLS:** All runtime queries run as a non-superuser role (`app_user`, `NOBYPASSRLS`) with `ENABLE` + `FORCE ROW LEVEL SECURITY` across `api_keys`, `customer_accounts`, `customers`, `webhook_events`, `outbound_actions`, and `agent_runs`. Every transaction binds `SELECT set_config('app.current_org_id', :org_id, true)` alongside explicit `WHERE org_id = :org_id` filters (`core/database.py`).
+- **PostgreSQL Forced RLS:** All runtime queries run as a non-superuser role (`app_user`, `NOBYPASSRLS`) with `ENABLE` + `FORCE ROW LEVEL SECURITY` across `api_keys`, `customers`, `webhook_events`, `outbound_actions`, and `agent_runs`. Every transaction binds `SELECT set_config('app.current_org_id', :org_id, true)` alongside explicit `WHERE org_id = :org_id` filters (`core/database.py`).
 - **Cryptographically Locked MCP Tools:** For each worker triage run, `EscalationAgent` mints a short-lived HS256 internal JWT (`JWT_TTL_SECONDS=300`) carrying `org_id`. Both MCP servers enforce `MCPJwtAuthMiddleware`, extract `org_id` strictly from verified JWT claims via a `ContextVar`, and never expose `org_id` as an LLM-controllable tool parameter (`mcp_servers/auth.py`).
 
 ### 2. Ingress Hardening & Two-Layer Idempotency
@@ -131,12 +131,14 @@ flowchart TD
 │   └── main.py                  # Typer CLI: create-org, seed-demo, send-webhook, replay-dlq
 ├── core/
 │   ├── config.py                # Pydantic v2 typed Settings (.env + defaults)
-│   ├── database.py              # Async engines (app_user RLS vs admin), dialect_insert helper
-│   ├── models.py                # SQLAlchemy ORM models (CustomerTier, Customer, AgentRun, etc.)
-│   ├── resilience.py            # Tenacity HTTP retry, 4-tier LLMRouter, deterministic fallback
+│   ├── database.py              # Async EngineRegistry (app_user RLS vs admin) & dialect insert
+│   ├── http_retry.py            # Tenacity 429 Retry-After / 5xx HTTP retry transport
+│   ├── models.py                # ORM models & finite-state StrEnums (EventStatus, RunStatus, ActionStatus)
+│   ├── resilience.py            # Unified 4-tier LLMRouter (OpenAI -> Anthropic -> Local -> Fallback)
 │   ├── schemas.py               # Pydantic contracts (TriageDecision, webhooks, API/eval DTOs)
 │   ├── security.py              # API key SHA-256 hashing, HMAC, internal JWT, sanitizers
-│   └── telemetry.py             # Wall-clock latency timer & per-model USD token cost calculator
+│   ├── telemetry.py             # Wall-clock latency timer & per-model USD token cost calculator
+│   └── triage_rules.py          # Prompt isolation template, fallback heuristics & offline rules
 ├── evals/
 │   ├── benchmark.py             # 10-case triage benchmark (Accuracy, Schema, Org Lock, p50/p95, $)
 │   └── dataset.jsonl            # Curated outage, duplicate, newsletter, OOO & prompt-injection cases
@@ -146,16 +148,17 @@ flowchart TD
 │   └── github_slack_mcp.py      # Streamable HTTP MCP (:8002): GitHub issues & Slack alert tools
 ├── migrations/
 │   ├── env.py                   # Alembic async migration runner (uses admin PostgreSQL role)
-│   └── versions/                # 0001_initial .. 0004_phase2_hardening (tables, RLS, Phase 2 cols)
+│   └── versions/                # 0001_initial .. 0005_drop_legacy_customer_accounts
 ├── tests/
 │   ├── conftest.py              # Shared async Postgres RLS / aiosqlite & FakeRedis fixtures
 │   ├── test_idempotency.py      # 256KB limit, control bytes, 10x storm, mid-flight crash recovery
 │   ├── test_resilience.py       # Retry-After, LLM failover, schema repair, 503 fallback, DLQ replay
 │   └── test_tenancy.py          # Cross-org 404 isolation, RLS enforcement, prompt-injection lock
 ├── worker/
-│   ├── agent.py                 # EscalationAgent, tag escaping, StreamableMCPCaller
+│   ├── agent.py                 # EscalationAgent, AgentProtocol, tag escaping, StreamableMCPCaller
 │   ├── main.py                  # arq WorkerSettings (max_tries=3, retry_jobs=True)
 │   └── tasks.py                 # State transitions, execute_idempotent_action, arq Retry/DLQ handling
+├── AGENTS.md                    # Repository engineering invariants & testing guidelines
 ├── Dockerfile                   # Python 3.12-slim non-root container image
 ├── docker-compose.yml           # postgres, redis, migrate, mcp-crm, mcp-github-slack, api, worker
 ├── Makefile                     # Developer shortcuts (up, down, migrate, seed, test, eval, lint)
@@ -307,12 +310,13 @@ Both MCP servers expose `/healthz` (`GET`) and `/mcp` (protected by `MCPJwtAuthM
 
 ## Database Schema & Migrations
 
-Managed via Alembic (`alembic upgrade head`) using the PostgreSQL admin role:
+Managed via Alembic (`alembic upgrade head`) using the PostgreSQL admin role across active tables (`organizations`, `api_keys`, `customers`, `webhook_events`, `outbound_actions`, `agent_runs`):
 
 - **`0001_initial.py`:** Creates `organizations`, `api_keys`, `customer_accounts`, `webhook_events`, `outbound_actions`, `agent_runs`, the `app_user` role (`NOBYPASSRLS`), `FORCE ROW LEVEL SECURITY` policies matching `app.current_org_id`, and `SECURITY DEFINER` function `resolve_api_key(p_key_hash)`.
 - **`0002_customers_table.py`:** Adds `customers` (`id`, `org_id`, `domain`, `company_name`, `tier` enum `enterprise|growth|starter`, `arr_usd`, `sla_minutes`, `github_repo`, `slack_channel`) with `UniqueConstraint("org_id", "domain")` and forced RLS policy.
 - **`0003_agent_run_tool_calls.py`:** Adds `mcp_tool_calls` JSON/JSONB column on `agent_runs`.
-- **`0004_phase2_hardening.py`:** Aligns Phase 2 columns (`webhook_events`: `provider`, `provider_event_id`, `attempt_count`; `outbound_actions`: `event_id`; `agent_runs`: `attempt_count`, `fallback_used`, `last_error`) and migrates legacy statuses (`succeeded`, `fallback_triaged`, `processing`, `in_progress`, `completed`).
+- **`0004_phase2_hardening.py`:** Aligns webhook/action/run columns (`webhook_events`: `provider`, `provider_event_id`, `attempt_count`; `outbound_actions`: `event_id`; `agent_runs`: `attempt_count`, `fallback_used`, `last_error`) and normalizes statuses.
+- **`0005_drop_legacy_customer_accounts.py`:** Drops the legacy `customer_accounts` table and its RLS policy after full migration to `customers`.
 
 ---
 
