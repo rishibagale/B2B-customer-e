@@ -49,7 +49,17 @@ def upgrade() -> None:
 
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        op.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE customers TO app_user")
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE customers TO app_user;
+            EXCEPTION WHEN insufficient_privilege OR undefined_object THEN
+                NULL;
+            END
+            $$;
+            """
+        )
         op.execute("ALTER TABLE customers ENABLE ROW LEVEL SECURITY")
         op.execute("ALTER TABLE customers FORCE ROW LEVEL SECURITY")
         op.execute(

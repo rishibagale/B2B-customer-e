@@ -1,0 +1,62 @@
+databases:
+  - name: escalation-db
+    databaseName: escalation_engine
+    user: escalation_user
+    plan: free
+
+services:
+  - type: redis
+    name: escalation-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  - type: web
+    name: escalation-sync-engine
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: ./scripts/start_combined.sh
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: escalation-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: escalation-redis
+          property: connectionString
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DRY_RUN
+        value: "true"
+      - key: PUBLIC_DEMO_MODE
+        value: "true"
+      - key: DEMO_RATE_LIMIT_PER_MINUTE
+        value: "10"
+      - key: CORS_ALLOW_ORIGINS
+        value: https://rishibagale.github.io,http://localhost:8000,http://127.0.0.1:8000
+      - key: CRM_MCP_URL
+        value: http://127.0.0.1:8001/mcp
+      - key: GITHUB_SLACK_MCP_URL
+        value: http://127.0.0.1:8002/mcp
+      - key: LLM_PROVIDER_MODE
+        value: auto
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SLACK_SIGNING_SECRET
+        generateValue: true
+      - key: EMAIL_WEBHOOK_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: SLACK_BOT_TOKEN
+        sync: false

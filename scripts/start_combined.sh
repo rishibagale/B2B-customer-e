@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[start_combined] Running database migrations..."
+alembic upgrade head
+
+echo "[start_combined] Seeding demo tenants (idempotent if-empty)..."
+python -m cli.main seed-demo --if-empty
+
+PIDS=()
+
+cleanup() {
+  local sig_exit="${1:-0}"
+  set +e
+  echo "[start_combined] Stopping child processes..."
+  for pid in "${PIDS[@]:-}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  wait 2>/dev/null || true
+  exit "$sig_exit"
+}
+
+trap 'cleanup 0' SIGTERM SIGINT
+
+export CRM_MCP_URL="${CRM_MCP_URL:-http://127.0.0.1:8001/mcp}"
+export GITHUB_SLACK_MCP_URL="${GITHUB_SLACK_MCP_URL:-http://127.0.0.1:8002/mcp}"
+
+echo "[start_combined] Starting CRM Postgres MCP server on 127.0.0.1:8001..."
+uvicorn mcp_servers.crm_postgres_mcp:app --host 127.0.0.1 --port 8001 &
+PIDS+=($!)
+
+echo "[start_combined] Starting GitHub/Slack MCP server on 127.0.0.1:8002..."
+uvicorn mcp_servers.github_slack_mcp:app --host 127.0.0.1 --port 8002 &
+PIDS+=($!)
+
+sleep 2
+
+echo "[start_combined] Starting arq background worker..."
+arq worker.main.WorkerSettings &
+PIDS+=($!)
+
+echo "[start_combined] Starting FastAPI web service on 0.0.0.0:${PORT:-8000}..."
+uvicorn api.main:app --host 0.0.0.0 --port "${PORT:-8000}" &
+API_PID=$!
+PIDS+=("$API_PID")
+
+set +e
+wait -n "${PIDS[@]}"
+exit_code=$?
+set -e
+
+echo "[start_combined] Child process exited with status ${exit_code}; cleaning up."
+cleanup "$exit_code"

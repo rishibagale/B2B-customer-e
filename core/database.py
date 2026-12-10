@@ -54,7 +54,7 @@ def configure_engines(
     resolved_admin = admin_engine or (
         resolved_app
         if use_shared_sqlite
-        else _build_engine(admin_url or settings.database_admin_url)
+        else _build_engine(admin_url or settings.effective_admin_database_url)
     )
     _registry.app_engine = resolved_app
     _registry.admin_engine = resolved_admin

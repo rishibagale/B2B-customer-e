@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>B2B Escalation &amp; Issue-Sync Engine — Operations Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen">
+  <header class="border-b border-slate-800 bg-slate-900/75 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-bold tracking-tight text-white">
+          Multi-Tenant B2B Escalation &amp; Issue-Sync Engine
+        </h1>
+        <p class="text-xs text-slate-400 mt-0.5">
+          Static GitHub Pages Frontend · Fast-ACK HMAC Ingress · Postgres RLS + JWT MCP · Idempotent Ledger · arq DLQ Replay
+        </p>
+      </div>
+      <div class="flex items-center gap-3 text-xs">
+        <span id="connection-badge" class="px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+          Checking backend...
+        </span>
+        <a
+          id="healthz-link"
+          href="#backend-connection"
+          class="hidden px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          /healthz
+        </a>
+        <a
+          id="repo-link"
+          href="https://github.com/rishibagale/B2B-customer-e"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+        >
+          GitHub Repo
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-6 py-6 space-y-6">
+    <!-- Backend Connection Card -->
+    <section id="backend-connection" class="bg-slate-900/80 border border-slate-800 rounded-xl p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div>
+          <h2 class="text-sm font-semibold text-white">Live Backend Connection (CORS API Target)</h2>
+          <p class="text-xs text-slate-400 mt-0.5">
+            GitHub Pages serves this static Ops SPA, which connects directly to your hosted FastAPI + Postgres + Redis + arq + MCP backend.
+          </p>
+        </div>
+        <span class="text-[11px] font-mono text-slate-400 bg-slate-950 px-2.5 py-1 rounded border border-slate-800">
+          Pass <code>?api=https://...</code> or configure <code>BACKEND_API_URL</code>
+        </span>
+      </div>
+
+      <form id="backend-url-form" class="flex flex-wrap items-end gap-3">
+        <div class="flex-1 min-w-[260px]">
+          <label for="backend-url-input" class="block text-xs font-medium text-slate-300 mb-1">
+            Backend API Base URL
+          </label>
+          <input
+            id="backend-url-input"
+            type="url"
+            placeholder="https://escalation-sync-engine.onrender.com or http://localhost:8000"
+            class="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+        </div>
+        <button
+          id="connect-backend-btn"
+          type="submit"
+          class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white transition"
+        >
+          Connect / Wake Backend
+        </button>
+        <button
+          id="clear-backend-btn"
+          type="button"
+          class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 border border-slate-700 transition"
+        >
+          Reset URL
+        </button>
+      </form>
+      <div id="connection-feedback" class="text-xs text-slate-400 mt-2.5"></div>
+    </section>
+
+    <!-- View Switcher Tabs -->
+    <div class="flex items-center gap-2 border-b border-slate-800 pb-2">
+      <button
+        id="tab-live-btn"
+        type="button"
+        class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white"
+      >
+        Live Ops Console
+      </button>
+      <button
+        id="tab-evals-btn"
+        type="button"
+        class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800"
+      >
+        40-Case Eval Benchmark (CI Snapshot)
+      </button>
+    </div>
+
+    <!-- Live Ops Panel -->
+    <div id="live-panel" class="space-y-6">
+      <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 class="text-sm font-semibold text-white">Simulate Webhook (Live Pipeline Sandbox)</h2>
+            <p class="text-xs text-slate-400 mt-0.5">
+              Fires a signed HMAC webhook against <code>/dashboard/simulate</code>, captures the demo tenant <code>sk_live_*</code> token, and polls <code>/api/runs</code> every 2s.
+            </p>
+          </div>
+          <span class="text-[11px] font-mono text-slate-400 bg-slate-950 px-2.5 py-1 rounded border border-slate-800">
+            Protected: 10 req/min per IP (Redis)
+          </span>
+        </div>
+
+        <form id="simulate-form" class="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+          <div>
+            <label for="sim-tenant" class="block text-xs font-medium text-slate-300 mb-1">Seeded Tenant</label>
+            <select id="sim-tenant" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white">
+              <option value="acme-cloud">Acme Cloud (stripe-enterprise.com)</option>
+              <option value="globex-systems">Globex Systems (wayne-enterprise.com)</option>
+            </select>
+          </div>
+          <div>
+            <label for="sim-provider" class="block text-xs font-medium text-slate-300 mb-1">Webhook Channel</label>
+            <select id="sim-provider" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white">
+              <option value="email">Email Webhook (/webhooks/email)</option>
+              <option value="slack">Slack Event (/webhooks/slack)</option>
+            </select>
+          </div>
+          <div>
+            <label for="sim-scenario" class="block text-xs font-medium text-slate-300 mb-1">Scenario Payload</label>
+            <select id="sim-scenario" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white">
+              <option value="enterprise-bug">Enterprise Sev-1 Outage</option>
+              <option value="duplicate-bug">Duplicate Bug Report</option>
+              <option value="noise">Forwarded Support Noise</option>
+              <option value="prompt-injection">Prompt Injection Attack</option>
+              <option value="provider-fault">Simulated Provider Fault -&gt; DLQ</option>
+            </select>
+          </div>
+          <button
+            id="sim-submit-btn"
+            type="submit"
+            class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium text-white transition disabled:opacity-50"
+          >
+            Simulate Webhook
+          </button>
+        </form>
+        <div id="sim-feedback" class="text-xs mt-3"></div>
+      </section>
+
+      <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-5">
+        <div class="flex flex-wrap items-end gap-4">
+          <div class="flex-1 min-w-[260px]">
+            <label for="api-key-input" class="block text-xs font-medium text-slate-300 mb-1.5">
+              Tenant Bearer API Key (<code>sk_live_*</code> — stored only in sessionStorage)
+            </label>
+            <input
+              id="api-key-input"
+              type="password"
+              placeholder="Paste sk_live_... or trigger Simulate Webhook above"
+              class="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm font-mono text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+          <div>
+            <label for="status-filter" class="block text-xs font-medium text-slate-300 mb-1.5">Status Filter</label>
+            <select id="status-filter" class="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white">
+              <option value="">All statuses</option>
+              <option value="queued">queued</option>
+              <option value="processing">processing</option>
+              <option value="succeeded">succeeded</option>
+              <option value="fallback_triaged">fallback_triaged</option>
+              <option value="dlq">dlq</option>
+            </select>
+          </div>
+          <button
+            id="load-dashboard-btn"
+            type="button"
+            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium text-white transition"
+          >
+            Load Tenant Telemetry
+          </button>
+        </div>
+        <div id="replay-feedback" class="text-xs text-emerald-400 mt-2"></div>
+      </section>
+
+      <section id="runs-container" class="space-y-6">
+        <div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-slate-400 text-sm">
+          Connect a live backend URL above and click <strong>Simulate Webhook</strong> (or enter a tenant <code>sk_live_*</code> key) to inspect live triage runs, latencies, token costs, and DLQ replay controls.
+        </div>
+      </section>
+    </div>
+
+    <!-- Eval Benchmark Panel -->
+    <div id="evals-panel" class="hidden space-y-6">
+      <section class="bg-slate-900/80 border border-slate-800 rounded-xl p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 class="text-sm font-semibold text-white">40-Case Messy Escalation Evaluation Scorecard</h2>
+            <p class="text-xs text-slate-400 mt-0.5">
+              Published from GitHub Actions CI (`evals/latest_report.json`) across forwarded email chains, duplicates, noise, Enterprise Sev-1 SLAs, and prompt-injection payloads.
+            </p>
+          </div>
+          <span id="eval-meta-badge" class="text-[11px] font-mono text-indigo-300 bg-indigo-950/60 px-2.5 py-1 rounded border border-indigo-800/70">
+            Loading report...
+          </span>
+        </div>
+        <div id="eval-scorecard-body" class="text-sm text-slate-300">
+          Loading CI evaluation report...
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from core.config import get_settings
 from core.database import dialect_insert, tenant_session
+from core.http_retry import RetryableUpstreamError
 from core.models import (
     REPLAYABLE_RUN_STATUSES,
     ActionStatus,
@@ -202,6 +203,11 @@ async def execute_webhook_event(
 
         event_row.status = EventStatus.PROCESSING
         event_row.attempt_count = max(event_row.attempt_count + 1, attempt)
+        demo_fault = (
+            event_row.payload.get("_demo_fault")
+            if isinstance(event_row.payload, dict)
+            else None
+        )
         normalized: NormalizedEscalationEvent = normalize_webhook_payload(
             org_id=org_id,
             webhook_event_id=event_row.id,
@@ -240,6 +246,9 @@ async def execute_webhook_event(
         run_id = run_row.id
 
     try:
+        if settings.dry_run and demo_fault:
+            raise RetryableUpstreamError(f"Simulated upstream provider fault ({demo_fault})")
+
         with measure_latency() as total_timer:
             tool_calls_log: list[dict[str, Any]] = []
             outcome, customer, jwt_token = await active_agent.triage(
@@ -432,6 +441,11 @@ def prepare_run_for_replay(run_row: AgentRun, event_row: WebhookEvent) -> UUID:
     run_row.last_error = None
     event_row.status = EventStatus.QUEUED
     event_row.last_error = None
+    if isinstance(event_row.payload, dict) and "_demo_fault" in event_row.payload:
+        # Clear simulated fault trigger before replay so recovery completes cleanly.
+        event_row.payload = {
+            k: v for k, v in event_row.payload.items() if k != "_demo_fault"
+        }
     return event_row.id
 
 

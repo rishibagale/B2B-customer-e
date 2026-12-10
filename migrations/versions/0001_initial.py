@@ -182,15 +182,15 @@ def upgrade() -> None:
                     CREATE ROLE app_user LOGIN PASSWORD 'app_password'
                         NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
                 END IF;
+                GRANT USAGE ON SCHEMA public TO app_user;
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+                GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_user;
+            EXCEPTION WHEN insufficient_privilege OR undefined_object THEN
+                NULL;
             END
             $$;
             """
         )
-        op.execute("GRANT USAGE ON SCHEMA public TO app_user;")
-        op.execute(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;"
-        )
-        op.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_user;")
 
         op.execute(
             """
@@ -209,7 +209,17 @@ def upgrade() -> None:
             $$;
             """
         )
-        op.execute("GRANT EXECUTE ON FUNCTION resolve_api_key(TEXT) TO app_user;")
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                GRANT EXECUTE ON FUNCTION resolve_api_key(TEXT) TO app_user;
+            EXCEPTION WHEN insufficient_privilege OR undefined_object THEN
+                NULL;
+            END
+            $$;
+            """
+        )
 
         for table_name in (
             "api_keys",

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from arq import Retry, create_pool
 from fastapi import FastAPI, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -28,8 +30,26 @@ class InMemoryArqPool:
 
     def __init__(self) -> None:
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._counters: dict[str, tuple[int, float | None]] = {}
 
     async def ping(self) -> bool:
+        return True
+
+    async def incr(self, key: str) -> int:
+        now = time.monotonic()
+        current, expires_at = self._counters.get(key, (0, None))
+        if expires_at is not None and now >= expires_at:
+            current = 0
+            expires_at = None
+        new_val = current + 1
+        self._counters[key] = (new_val, expires_at)
+        return new_val
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        if key not in self._counters:
+            return False
+        current, _ = self._counters[key]
+        self._counters[key] = (current, time.monotonic() + float(seconds))
         return True
 
     async def enqueue_job(
@@ -91,6 +111,21 @@ app = FastAPI(
     title="B2B Customer Escalation & Issue-Sync Engine",
     version="0.1.0",
     lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_settings().cors_allow_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Slack-Signature",
+        "X-Slack-Request-Timestamp",
+        "X-Webhook-Signature",
+        "X-Webhook-Timestamp",
+    ],
+    expose_headers=["Retry-After"],
 )
 app.include_router(dashboard_router)
 app.include_router(webhooks_router)

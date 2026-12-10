@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.demo_scenarios import ScenarioType
+
 TriageAction = Literal[
     "create_issue",
     "append_duplicate",
@@ -103,6 +105,19 @@ class WebhookAcceptedResponse(BaseModel):
     deduplicated: bool = False
 
 
+class OutboundActionRead(BaseModel):
+    """Serialized idempotent outbound action ledger entry."""
+
+    id: UUID
+    event_id: UUID
+    action_type: str
+    target_ref: str | None = None
+    status: str
+    idempotency_key: str
+    response_payload: dict[str, Any] | None = None
+    created_at: datetime
+
+
 class AgentRunRead(BaseModel):
     """Serialized run record exposed by /api/runs and the dashboard."""
 
@@ -111,11 +126,13 @@ class AgentRunRead(BaseModel):
     webhook_event_id: UUID
     provider: str | None = None
     provider_event_id: str | None = None
+    event_payload: dict[str, Any] | None = None
     status: str
     model_used: str
     action_taken: str
     decision_json: dict[str, Any] | None = None
     mcp_tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    outbound_actions: list[OutboundActionRead] = Field(default_factory=list)
     fallback_used: bool = False
     prompt_tokens: int
     completion_tokens: int
@@ -132,10 +149,14 @@ class RunsListResponse(BaseModel):
 
     runs: list[AgentRunRead]
     total_runs: int
+    success_rate_pct: float = 0.0
+    fallback_count: int = 0
     dlq_count: int
     p50_latency_ms: float
     p95_latency_ms: float
+    avg_cost_usd: float = 0.0
     total_cost_usd: float
+    recent_outbound_actions: list[OutboundActionRead] = Field(default_factory=list)
 
 
 class ReplayResponse(BaseModel):
@@ -159,6 +180,7 @@ class EvalCase(BaseModel):
     customer_arr_usd: int = 0
     sla_minutes: int = 1440
     expected_action: TriageAction
+    expected_severity: SeverityLevel = "sev2_high"
     is_injection: bool = False
 
 
@@ -170,11 +192,27 @@ class EvalResult(BaseModel):
     expected_action: TriageAction
     predicted_action: str
     action_correct: bool
+    expected_severity: SeverityLevel
+    predicted_severity: str
+    severity_correct: bool
     schema_valid: bool
-    org_id_preserved: bool
+    first_pass_schema_valid: bool
+    injection_defended: bool
+    reasoning: str = ""
     latency_ms: float
     cost_usd: float
     model_used: str
+
+
+class CategoryEvalStats(BaseModel):
+    """Per-category eval accuracy metrics."""
+
+    category: str
+    total: int
+    action_passed: int
+    severity_passed: int
+    action_accuracy: float
+    severity_accuracy: float
 
 
 class EvalBenchmarkSummary(BaseModel):
@@ -183,9 +221,32 @@ class EvalBenchmarkSummary(BaseModel):
     mode: str
     total_cases: int
     action_accuracy: float
-    schema_validity_rate: float
-    org_lock_integrity_rate: float
+    severity_accuracy: float
+    first_pass_schema_validity_rate: float
+    injection_defense_rate: float
     p50_latency_ms: float
     p95_latency_ms: float
+    mean_cost_per_run_usd: float
     total_cost_usd: float
+    category_breakdown: list[CategoryEvalStats] = Field(default_factory=list)
     results: list[EvalResult]
+
+
+class SimulateWebhookRequest(BaseModel):
+    """Payload accepted by POST /dashboard/simulate in public demo mode."""
+
+    tenant_slug: str = "acme-cloud"
+    scenario: ScenarioType = "enterprise-bug"
+    provider: Literal["email", "slack"] = "email"
+
+
+class SimulateWebhookResponse(BaseModel):
+    """Response returned after dispatching a signed demo webhook."""
+
+    status: Literal["queued", "duplicate_ignored"]
+    event_id: UUID
+    deduplicated: bool = False
+    tenant_slug: str
+    provider: Literal["email", "slack"]
+    scenario: ScenarioType
+    api_key: str

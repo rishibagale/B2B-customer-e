@@ -91,6 +91,7 @@ class TriageOutcome:
     cost_usd: float
     latency_ms: float
     used_fallback: bool = False
+    first_pass_schema_valid: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +262,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         tool_executor: ToolExecutor | None,
-    ) -> tuple[TriageDecision, int, int]:
+    ) -> tuple[TriageDecision, int, int, bool]:
         messages: list[dict[str, Any]] = [{"role": "user", "content": user_prompt}]
         total_prompt = 0
         total_completion = 0
@@ -322,7 +323,7 @@ class LLMRouter:
                     )
                     continue
 
-                return decision, total_prompt, total_completion
+                return decision, total_prompt, total_completion, not repaired_once
 
             raise ValueError(f"Model {model} exceeded maximum tool-calling/repair rounds")
         finally:
@@ -387,7 +388,7 @@ class LLMRouter:
         with measure_latency() as timer:
             for model_label, adapter, api_model, billable in candidates:
                 try:
-                    decision, p_tok, c_tok = await self._execute_provider_loop(
+                    decision, p_tok, c_tok, first_pass = await self._execute_provider_loop(
                         adapter=adapter,
                         model=api_model,
                         system_prompt=system_prompt,
@@ -402,6 +403,7 @@ class LLMRouter:
                         completion_tokens=c_tok,
                         cost_usd=cost,
                         latency_ms=timer.elapsed_ms,
+                        first_pass_schema_valid=first_pass,
                     )
                 except (
                     RetryableUpstreamError,

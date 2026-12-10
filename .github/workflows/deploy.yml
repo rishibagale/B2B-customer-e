@@ -1,0 +1,203 @@
+name: CI, Backend Smoke & GitHub Pages Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_live_smoke:
+        description: "Boot full single-service backend stack and test /healthz + /dashboard/simulate smoke flow"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-and-backend
+  cancel-in-progress: false
+
+jobs:
+  backend-ci-and-smoke:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: escalation_engine
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d escalation_engine"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://app_user:app_password@127.0.0.1:5432/escalation_engine
+      DATABASE_ADMIN_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/escalation_engine
+      TEST_DATABASE_URL: postgresql+asyncpg://app_user:app_password@127.0.0.1:5432/escalation_engine
+      TEST_DATABASE_ADMIN_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/escalation_engine
+      REDIS_URL: redis://127.0.0.1:6379/0
+      TEST_REDIS_URL: redis://127.0.0.1:6379/1
+      CRM_MCP_URL: http://127.0.0.1:8001/mcp
+      GITHUB_SLACK_MCP_URL: http://127.0.0.1:8002/mcp
+      DRY_RUN: "true"
+      PUBLIC_DEMO_MODE: "true"
+      LLM_PROVIDER_MODE: auto
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 with uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install project and dev dependencies
+        run: uv sync --extra dev --python 3.12
+
+      - name: Prepare local environment template
+        run: cp .env.example .env
+
+      - name: Run Ruff strict lint checks
+        run: uv run --no-sync ruff check .
+
+      - name: Apply Alembic migrations (Postgres RLS + app_user)
+        run: uv run --no-sync alembic upgrade head
+
+      - name: Seed demo tenants idempotently
+        run: uv run --no-sync python -m cli.main seed-demo --if-empty
+
+      - name: Run full pytest suite against PostgreSQL RLS & Redis
+        run: uv run --no-sync pytest -v --tb=short
+
+      - name: Generate 40-case evaluation scorecard
+        run: uv run --no-sync python -m evals.benchmark --mode offline
+
+      - name: Execute combined backend stack smoke check (MCPs + arq + FastAPI)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_live_smoke }}
+        run: |
+          chmod +x scripts/start_combined.sh
+          uv run --no-sync bash -c '
+            ./scripts/start_combined.sh &
+            LAUNCH_PID=$!
+            cleanup() { kill -TERM "$LAUNCH_PID" 2>/dev/null || true; wait "$LAUNCH_PID" 2>/dev/null || true; }
+            trap cleanup EXIT
+
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+
+            curl -fsS http://127.0.0.1:8000/healthz | grep -q "\"status\":\"ok\""
+            SIM_OUT=$(curl -fsS -X POST http://127.0.0.1:8000/dashboard/simulate \
+              -H "Content-Type: application/json" \
+              -d "{\"tenant_slug\":\"acme-cloud\",\"provider\":\"email\",\"scenario\":\"enterprise-bug\"}")
+            API_KEY=$(python3 -c "import json, sys; print(json.loads(sys.argv[1])[\"api_key\"])" "$SIM_OUT")
+
+            for i in $(seq 1 20); do
+              RUNS_JSON=$(curl -fsS http://127.0.0.1:8000/api/runs -H "Authorization: Bearer $API_KEY")
+              if echo "$RUNS_JSON" | grep -q "\"status\":\"succeeded\""; then
+                echo "Smoke run succeeded via full MCP + arq + PostgreSQL RLS pipeline."
+                exit 0
+              fi
+              sleep 1
+            done
+
+            echo "Smoke run did not reach succeeded status in time: $RUNS_JSON" >&2
+            exit 1
+          '
+
+      - name: Upload eval scorecard artifact for GitHub Pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: evals/latest_report.json
+          retention-days: 7
+
+  deploy-pages:
+    needs: backend-ci-and-smoke
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage static GitHub Pages bundle
+        run: |
+          mkdir -p pages_dist
+          cp -r frontend/* pages_dist/
+          touch pages_dist/.nojekyll
+
+      - name: Download CI eval report into Pages bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: eval-report
+          path: pages_dist
+
+      - name: Inject eval_report.json filename & BACKEND_API_URL into config.json
+        env:
+          BACKEND_API_URL: ${{ vars.BACKEND_API_URL }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ -f pages_dist/latest_report.json ]; then
+            mv pages_dist/latest_report.json pages_dist/eval_report.json
+          fi
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          cfg = {
+              "backendUrl": (os.environ.get("BACKEND_API_URL") or "").strip().rstrip("/"),
+              "repoUrl": os.environ.get("REPO_URL") or "https://github.com/rishibagale/B2B-customer-e",
+          }
+          Path("pages_dist/config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./pages_dist
+
+      - name: Deploy GitHub Pages site
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  deploy-backend:
+    needs: backend-ci-and-smoke
+    if: ${{ github.ref == 'refs/heads/main' && secrets.RENDER_DEPLOY_HOOK != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render backend deployment hook
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK" >/dev/null
+          echo "Triggered Render deploy hook cleanly."

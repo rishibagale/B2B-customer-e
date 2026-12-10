@@ -27,13 +27,16 @@ test-local:
 	$(UV_PY) pytest -v
 
 eval:
-	docker compose exec -T api python -m evals.benchmark
+	docker compose exec -T api python -m evals.benchmark --mode live
 
-eval-local:
-	$(UV_PY) python -m evals.benchmark
+eval-offline:
+	$(UV_PY) python -m evals.benchmark --mode offline
+
+eval-live-local:
+	$(UV_PY) python -m evals.benchmark --mode live
 
 verify-imports:
-	$(UV_PY) python -c "import core.config, core.database, core.http_retry, core.models, core.schemas, core.security, core.resilience, core.telemetry, core.triage_rules, api.main, api.deps, api.routes.webhooks, api.routes.runs, api.routes.dashboard, worker.main, worker.tasks, worker.agent, mcp_servers.auth, mcp_servers.crm_postgres_mcp, mcp_servers.github_slack_mcp, cli.main, evals.benchmark; print('ALL_IMPORTS_OK')"
+	$(UV_PY) python -c "import core.config, core.database, core.demo_scenarios, core.http_retry, core.models, core.schemas, core.security, core.resilience, core.telemetry, core.triage_rules, api.main, api.deps, api.routes.webhooks, api.routes.runs, api.routes.dashboard, worker.main, worker.tasks, worker.agent, mcp_servers.auth, mcp_servers.crm_postgres_mcp, mcp_servers.github_slack_mcp, cli.main, evals.fixtures, evals.benchmark; print('ALL_IMPORTS_OK')"
 
 lint:
 	$(UV_PY) ruff check .

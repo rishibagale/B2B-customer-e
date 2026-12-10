@@ -1,6 +1,7 @@
 """Tenant-scoped AgentRun queries and replay endpoints."""
 
 import math
+from collections import defaultdict
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -9,8 +10,8 @@ from sqlalchemy import desc, select
 
 from api.deps import ArqPoolDep, TenantDep
 from core.database import tenant_session
-from core.models import AgentRun, RunStatus, WebhookEvent
-from core.schemas import AgentRunRead, ReplayResponse, RunsListResponse
+from core.models import AgentRun, OutboundAction, RunStatus, WebhookEvent
+from core.schemas import AgentRunRead, OutboundActionRead, ReplayResponse, RunsListResponse
 from worker.tasks import prepare_run_for_replay
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -30,10 +31,25 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return round(interpolated, 2)
 
 
+def _serialize_outbound_action(action: OutboundAction) -> OutboundActionRead:
+    return OutboundActionRead(
+        id=action.id,
+        event_id=action.event_id,
+        action_type=action.action_type,
+        target_ref=action.target_ref,
+        status=action.status,
+        idempotency_key=action.idempotency_key,
+        response_payload=action.response_payload,
+        created_at=action.created_at,
+    )
+
+
 def _build_agent_run_read(
     run: AgentRun,
     provider: str | None,
     provider_event_id: str | None,
+    event_payload: dict[str, object] | None = None,
+    outbound_actions: list[OutboundActionRead] | None = None,
 ) -> AgentRunRead:
     """Serialize an ORM AgentRun plus joined event provider metadata."""
     return AgentRunRead(
@@ -42,11 +58,13 @@ def _build_agent_run_read(
         webhook_event_id=run.webhook_event_id,
         provider=provider,
         provider_event_id=provider_event_id,
+        event_payload=event_payload,
         status=run.status,
         model_used=run.model_used,
         action_taken=run.action_taken,
         decision_json=run.decision_json,
         mcp_tool_calls=list(run.mcp_tool_calls or []),
+        outbound_actions=outbound_actions or [],
         fallback_used=bool(run.fallback_used),
         prompt_tokens=run.prompt_tokens,
         completion_tokens=run.completion_tokens,
@@ -70,14 +88,22 @@ async def fetch_tenant_runs_summary(
     async with tenant_session(org_id) as session:
         all_metrics_rows = (
             await session.execute(
-                select(AgentRun.status, AgentRun.latency_ms, AgentRun.total_cost_usd).where(
-                    AgentRun.org_id == org_id
-                )
+                select(
+                    AgentRun.status,
+                    AgentRun.latency_ms,
+                    AgentRun.total_cost_usd,
+                    AgentRun.fallback_used,
+                ).where(AgentRun.org_id == org_id)
             )
         ).all()
 
         stmt = (
-            select(AgentRun, WebhookEvent.provider, WebhookEvent.provider_event_id)
+            select(
+                AgentRun,
+                WebhookEvent.provider,
+                WebhookEvent.provider_event_id,
+                WebhookEvent.payload,
+            )
             .join(WebhookEvent, WebhookEvent.id == AgentRun.webhook_event_id)
             .where(AgentRun.org_id == org_id)
             .order_by(desc(AgentRun.created_at))
@@ -88,23 +114,51 @@ async def fetch_tenant_runs_summary(
             stmt = stmt.where(AgentRun.status == status_filter)
 
         joined_rows = (await session.execute(stmt)).all()
+        outbound_rows = (
+            await session.execute(
+                select(OutboundAction)
+                .where(OutboundAction.org_id == org_id)
+                .order_by(desc(OutboundAction.created_at))
+                .limit(100)
+            )
+        ).scalars().all()
 
+    total_runs = len(all_metrics_rows)
     latencies = sorted(float(r[1]) for r in all_metrics_rows if r[1] is not None and float(r[1]) > 0)
+    succeeded_count = sum(1 for r in all_metrics_rows if r[0] == RunStatus.SUCCEEDED)
+    fallback_count = sum(
+        1 for r in all_metrics_rows if r[0] == RunStatus.FALLBACK_TRIAGED or bool(r[3])
+    )
     dlq_count = sum(1 for r in all_metrics_rows if r[0] == RunStatus.DLQ)
     total_cost = round(sum(float(r[2] or 0.0) for r in all_metrics_rows), 6)
 
+    serialized_actions = [_serialize_outbound_action(row) for row in outbound_rows]
+    actions_by_event: dict[UUID, list[OutboundActionRead]] = defaultdict(list)
+    for act in serialized_actions:
+        actions_by_event[act.event_id].append(act)
+
     runs = [
-        _build_agent_run_read(run, provider, provider_event_id)
-        for run, provider, provider_event_id in joined_rows
+        _build_agent_run_read(
+            run,
+            provider,
+            provider_event_id,
+            event_payload,
+            actions_by_event.get(run.webhook_event_id, []),
+        )
+        for run, provider, provider_event_id, event_payload in joined_rows
     ]
 
     return RunsListResponse(
         runs=runs,
-        total_runs=len(all_metrics_rows),
+        total_runs=total_runs,
+        success_rate_pct=round((succeeded_count / total_runs) * 100.0, 1) if total_runs else 0.0,
+        fallback_count=fallback_count,
         dlq_count=dlq_count,
         p50_latency_ms=_percentile(latencies, 50),
         p95_latency_ms=_percentile(latencies, 95),
+        avg_cost_usd=round(total_cost / total_runs, 6) if total_runs else 0.0,
         total_cost_usd=total_cost,
+        recent_outbound_actions=serialized_actions[:15],
     )
 
 
@@ -133,7 +187,12 @@ async def get_run(
     async with tenant_session(tenant.org_id) as session:
         row = (
             await session.execute(
-                select(AgentRun, WebhookEvent.provider, WebhookEvent.provider_event_id)
+                select(
+                    AgentRun,
+                    WebhookEvent.provider,
+                    WebhookEvent.provider_event_id,
+                    WebhookEvent.payload,
+                )
                 .join(WebhookEvent, WebhookEvent.id == AgentRun.webhook_event_id)
                 .where(
                     AgentRun.id == run_id,
@@ -146,8 +205,25 @@ async def get_run(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Run not found",
         )
-    run, provider, provider_event_id = row
-    return _build_agent_run_read(run, provider, provider_event_id)
+    run, provider, provider_event_id, event_payload = row
+    async with tenant_session(tenant.org_id) as session:
+        run_actions = (
+            await session.execute(
+                select(OutboundAction)
+                .where(
+                    OutboundAction.org_id == tenant.org_id,
+                    OutboundAction.event_id == run.webhook_event_id,
+                )
+                .order_by(desc(OutboundAction.created_at))
+            )
+        ).scalars().all()
+    return _build_agent_run_read(
+        run,
+        provider,
+        provider_event_id,
+        event_payload,
+        [_serialize_outbound_action(row) for row in run_actions],
+    )
 
 
 @router.post(

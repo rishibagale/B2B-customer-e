@@ -20,7 +20,9 @@ target_metadata = Base.metadata
 
 
 def _get_migration_url() -> str:
-    return get_settings().database_admin_url
+    settings = get_settings()
+    # Respect explicit admin override when set (e.g. Docker Compose), else use coerced DATABASE_URL.
+    return settings.database_admin_url or settings.database_url
 
 
 def run_migrations_offline() -> None:

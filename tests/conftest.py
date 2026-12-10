@@ -48,6 +48,12 @@ class SpyArqPool:
     async def ping(self) -> bool:
         return bool(await self._inner.ping())
 
+    async def incr(self, key: str) -> int:
+        return int(await self._inner.incr(key))
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return bool(await self._inner.expire(key, seconds))
+
     async def enqueue_job(
         self, function: str, *args: Any, _job_id: str | None = None, **kwargs: Any
     ) -> Any:

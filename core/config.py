@@ -1,12 +1,45 @@
 """Environment-backed runtime configuration."""
 
+import json
 from functools import lru_cache
-from typing import Literal
-from urllib.parse import urlparse
+from typing import Annotated, Literal
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from arq.connections import RedisSettings
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+def normalize_async_database_url(raw_url: str) -> str:
+    """Coerce postgres:// or postgresql:// URLs and sslmode params for asyncpg."""
+    value = raw_url.strip()
+    if not value:
+        return value
+    if value.startswith("postgres://"):
+        value = "postgresql+asyncpg://" + value.removeprefix("postgres://")
+    elif value.startswith("postgresql://"):
+        value = "postgresql+asyncpg://" + value.removeprefix("postgresql://")
+
+    if not value.startswith("postgresql+asyncpg://"):
+        return value
+
+    parts = urlsplit(value)
+    if not parts.query:
+        return value
+
+    query_items = parse_qsl(parts.query, keep_blank_values=True)
+    cleaned: list[tuple[str, str]] = []
+    has_ssl = any(k == "ssl" for k, _ in query_items)
+    for k, v in query_items:
+        if k == "sslmode":
+            # asyncpg rejects libpq's sslmode parameter and expects ssl=require instead.
+            if v.lower() in ("require", "verify-ca", "verify-full") and not has_ssl:
+                cleaned.append(("ssl", "require"))
+                has_ssl = True
+            continue
+        cleaned.append((k, v))
+
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned), parts.fragment))
 
 
 class Settings(BaseSettings):
@@ -21,18 +54,13 @@ class Settings(BaseSettings):
     app_env: str = Field(default="development")
     log_level: str = Field(default="INFO")
 
-    # Database URLs (app_user enforces RLS; admin runs Alembic migrations and CLI provisioning)
     database_url: str = Field(
         default="postgresql+asyncpg://app_user:app_password@localhost:5432/escalation_engine"
     )
-    database_admin_url: str = Field(
-        default="postgresql+asyncpg://postgres:postgres@localhost:5432/escalation_engine"
-    )
+    database_admin_url: str = Field(default="")
 
-    # Redis & Queue
     redis_url: str = Field(default="redis://localhost:6379/0")
 
-    # Security & Webhook Ingress Hardening
     jwt_secret: str = Field(default="dev-change-me-32-byte-internal-mcp-jwt-secret")
     jwt_algorithm: str = Field(default="HS256")
     jwt_ttl_seconds: int = Field(default=300, ge=30, le=3600)
@@ -41,7 +69,6 @@ class Settings(BaseSettings):
     hmac_tolerance_seconds: int = Field(default=300, ge=0)
     max_webhook_bytes: int = Field(default=262_144, ge=1024)
 
-    # LLM Router & Alternates
     llm_provider_mode: Literal[
         "auto", "openai", "anthropic", "openai_compatible", "deterministic"
     ] = Field(default="auto")
@@ -56,12 +83,21 @@ class Settings(BaseSettings):
     llm_max_attempts: int = Field(default=2, ge=1, le=10)
     http_max_attempts: int = Field(default=4, ge=1, le=10)
 
-    # Streamable HTTP MCP Endpoints
     crm_mcp_url: str = Field(default="http://localhost:8001/mcp")
     github_slack_mcp_url: str = Field(default="http://localhost:8002/mcp")
 
-    # Connector & Dry-Run Mode
     dry_run: bool = Field(default=True)
+    public_demo_mode: bool = Field(default=True)
+    demo_rate_limit_per_minute: int = Field(default=10, ge=1, le=120)
+    cors_allow_origins: Annotated[list[str], NoDecode] = Field(
+        default=[
+            "https://rishibagale.github.io",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://localhost:5500",
+            "http://127.0.0.1:5500",
+        ]
+    )
     github_token: str = Field(default="")
     github_default_repo: str = Field(default="acme-org/support-escalations")
     slack_bot_token: str = Field(default="")
@@ -69,9 +105,32 @@ class Settings(BaseSettings):
     fallback_slack_channel: str = Field(default="#triage-fallback")
     fallback_alert_webhook_url: str = Field(default="")
 
-    # Worker Retry & DLQ Policy
     worker_max_tries: int = Field(default=3, ge=1, le=10)
     worker_retry_delays_seconds: tuple[int, ...] = Field(default=(10, 30, 90))
+
+    @field_validator("database_url", "database_admin_url", mode="before")
+    @classmethod
+    def _coerce_database_url(cls, raw_value: str) -> str:
+        if not isinstance(raw_value, str):
+            return raw_value
+        return normalize_async_database_url(raw_value)
+
+    @field_validator("cors_allow_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, raw_value: object) -> object:
+        if isinstance(raw_value, str):
+            stripped = raw_value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                return json.loads(stripped)
+            return [origin.strip().rstrip("/") for origin in stripped.split(",") if origin.strip()]
+        return raw_value
+
+    @property
+    def effective_admin_database_url(self) -> str:
+        """Return admin URL when set, otherwise fall back to coerced database_url."""
+        return self.database_admin_url or self.database_url
 
     def retry_delay_for(self, attempt: int) -> float:
         """Return backoff delay in seconds for a 1-indexed job attempt."""
