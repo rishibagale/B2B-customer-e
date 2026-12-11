@@ -89,6 +89,9 @@ class Organization(Base):
     api_keys: Mapped[list["ApiKey"]] = relationship(
         back_populates="organization", cascade="all, delete-orphan"
     )
+    customers: Mapped[list["Customer"]] = relationship(
+        back_populates="organization", cascade="all, delete-orphan"
+    )
 
 
 class ApiKey(Base):
@@ -150,6 +153,8 @@ class Customer(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+    organization: Mapped[Organization] = relationship(back_populates="customers")
 
 
 class WebhookEvent(Base):

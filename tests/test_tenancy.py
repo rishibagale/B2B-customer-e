@@ -1,6 +1,7 @@
 """Cross-tenant isolation, live Streamable HTTP MCP tools, LLM tool-calling loop, and CLI tests."""
 
 import json
+import re
 from uuid import uuid4
 
 import httpx
@@ -507,11 +508,16 @@ async def test_cli_seed_demo_and_send_webhook(
         )
         assert sig.startswith("sha256=")
 
-    help_res = runner.invoke(cli_app, ["send-webhook", "--help"])
+    help_res = runner.invoke(
+        cli_app,
+        ["send-webhook", "--help"],
+        env={"NO_COLOR": "1", "TERM": "dumb"},
+    )
     assert help_res.exit_code == 0
-    assert "--org-key" in help_res.output
-    assert "--provider" in help_res.output
-    assert "--scenario" in help_res.output
+    clean_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.output)
+    assert "--org-key" in clean_help
+    assert "--provider" in clean_help
+    assert "--scenario" in clean_help
     assert acme_key.startswith("sk_live_")
 
 

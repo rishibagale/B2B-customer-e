@@ -16,7 +16,7 @@ import pytest
 from arq import create_pool
 from arq.connections import RedisSettings
 from asgi_lifespan import LifespanManager
-from sqlalchemy import delete
+from sqlalchemy import delete, event
 
 from api.main import app as fastapi_app
 from core.config import get_settings
@@ -176,6 +176,13 @@ async def db_setup(tmp_path: Any) -> AsyncIterator[str]:
         sqlite_url = f"sqlite+aiosqlite:///{sqlite_path.as_posix()}"
         configure_engines(app_url=sqlite_url, admin_url=sqlite_url)
         engine = get_app_engine()
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _set_sqlite_fk_pragma(dbapi_conn: Any, _record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         yield "sqlite"
@@ -213,6 +220,11 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
             [
                 Organization(id=org_a_id, name=f"Org A {suffix}", slug=f"org-a-{suffix}"),
                 Organization(id=org_b_id, name=f"Org B {suffix}", slug=f"org-b-{suffix}"),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
                 ApiKey(
                     org_id=org_a_id,
                     name="org-a-test",
