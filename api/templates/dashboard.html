@@ -135,6 +135,12 @@
                     <div class="text-[11px] uppercase tracking-wider text-slate-400 mb-1">Sanitized Inbound Payload</div>
                     <pre class="text-slate-300 overflow-x-auto max-h-40">{{ run.event_payload | tojson(indent=2) if run.event_payload else "N/A" }}</pre>
                   </div>
+                  {% if run.last_error %}
+                  <div>
+                    <div class="text-[11px] uppercase tracking-wider text-rose-400 mb-1">Last Error</div>
+                    <pre class="text-rose-300 whitespace-pre-wrap break-words overflow-x-auto max-h-36">{{ run.last_error }}</pre>
+                  </div>
+                  {% endif %}
                   <div>
                     <div class="text-[11px] uppercase tracking-wider text-slate-400 mb-1">Parsed TriageDecision</div>
                     <pre class="text-emerald-300 overflow-x-auto max-h-44">{{ run.decision_json | tojson(indent=2) if run.decision_json else "Pending completion" }}</pre>
@@ -177,7 +183,7 @@
               <div class="text-cyan-400 mt-0.5">${{ "%.5f"|format(run.total_cost_usd) }}</div>
             </td>
             <td class="px-4 py-3 text-right">
-              {% if run.status in ['dlq', 'fallback_triaged'] %}
+              {% if run.status in ['dlq', 'fallback_triaged', 'failed'] %}
               <button
                 type="button"
                 hx-post="/api/runs/{{ run.id }}/replay"
@@ -185,7 +191,7 @@
                 hx-swap="innerHTML"
                 class="px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition"
               >
-                Replay DLQ
+                Replay
               </button>
               {% else %}
               <span class="text-xs text-slate-600">—</span>
@@ -375,6 +381,7 @@
             <option value="processing">processing</option>
             <option value="succeeded">succeeded</option>
             <option value="fallback_triaged">fallback_triaged</option>
+            <option value="failed">failed</option>
             <option value="dlq">dlq</option>
           </select>
         </div>

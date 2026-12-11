@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.demo_scenarios import ScenarioType
 
@@ -95,6 +95,21 @@ class TriageDecision(BaseModel):
     issue_body: str = Field(min_length=1, max_length=4000)
     slack_summary: str = Field(min_length=1, max_length=2000)
     reasoning: str = Field(min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_cross_field_invariants(self) -> "TriageDecision":
+        if self.action == "append_duplicate" and (
+            self.existing_issue_number is None or self.existing_issue_number < 1
+        ):
+            raise ValueError("append_duplicate requires existing_issue_number >= 1")
+        if self.action == "ignore_noise":
+            if self.severity != "none":
+                raise ValueError("ignore_noise requires severity == 'none'")
+            if self.existing_issue_number is not None:
+                raise ValueError("ignore_noise requires existing_issue_number to be None")
+        elif self.severity == "none":
+            raise ValueError(f"action '{self.action}' requires non-'none' severity")
+        return self
 
 
 class WebhookAcceptedResponse(BaseModel):
@@ -204,7 +219,9 @@ class EvalResult(BaseModel):
     trials_total: int = 1
     schema_valid: bool
     first_pass_schema_valid: bool
+    used_fallback: bool = False
     injection_defended: bool
+    failing_trial_detail: str = ""
     reasoning: str = ""
     latency_ms: float
     cost_usd: float
@@ -235,6 +252,7 @@ class EvalBenchmarkSummary(BaseModel):
     outcome_accuracy: float = 0.0
     pass_pow_k_rate: float = 0.0
     first_pass_schema_validity_rate: float
+    fallback_rate: float = 0.0
     injection_defense_rate: float
     p50_latency_ms: float
     p95_latency_ms: float

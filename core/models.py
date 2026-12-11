@@ -87,10 +87,19 @@ class Organization(Base):
     )
 
     api_keys: Mapped[list["ApiKey"]] = relationship(
-        back_populates="organization", cascade="all, delete-orphan"
+        back_populates="organization", cascade="all, delete-orphan", passive_deletes=True
     )
     customers: Mapped[list["Customer"]] = relationship(
-        back_populates="organization", cascade="all, delete-orphan"
+        back_populates="organization", cascade="all, delete-orphan", passive_deletes=True
+    )
+    webhook_events: Mapped[list["WebhookEvent"]] = relationship(
+        back_populates="organization", cascade="all, delete-orphan", passive_deletes=True
+    )
+    outbound_actions: Mapped[list["OutboundAction"]] = relationship(
+        back_populates="organization", cascade="all, delete-orphan", passive_deletes=True
+    )
+    agent_runs: Mapped[list["AgentRun"]] = relationship(
+        back_populates="organization", cascade="all, delete-orphan", passive_deletes=True
     )
 
 
@@ -185,6 +194,14 @@ class WebhookEvent(Base):
     )
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    organization: Mapped[Organization] = relationship(back_populates="webhook_events")
+    outbound_actions: Mapped[list["OutboundAction"]] = relationship(
+        back_populates="webhook_event", cascade="all, delete-orphan", passive_deletes=True
+    )
+    agent_runs: Mapped[list["AgentRun"]] = relationship(
+        back_populates="webhook_event", cascade="all, delete-orphan", passive_deletes=True
+    )
+
 
 class OutboundAction(Base):
     """Ledger enforcing at-most-once execution for GitHub and Slack mutations."""
@@ -218,6 +235,9 @@ class OutboundAction(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+    organization: Mapped[Organization] = relationship(back_populates="outbound_actions")
+    webhook_event: Mapped[WebhookEvent] = relationship(back_populates="outbound_actions")
 
 
 class AgentRun(Base):
@@ -259,3 +279,6 @@ class AgentRun(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    organization: Mapped[Organization] = relationship(back_populates="agent_runs")
+    webhook_event: Mapped[WebhookEvent] = relationship(back_populates="agent_runs")

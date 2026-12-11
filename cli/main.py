@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,10 +12,10 @@ from arq import create_pool
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from core.config import get_settings
-from core.database import admin_session, dialect_insert, dispose_engines
+from core.database import admin_session, dialect_insert, dispose_engines, tenant_session
 from core.demo_scenarios import build_scenario_payload
 from core.models import (
     AgentRun,
@@ -26,7 +27,14 @@ from core.models import (
     RunStatus,
     WebhookEvent,
 )
-from core.security import compute_email_hmac_signature, compute_slack_signature, generate_api_key
+from core.schemas import EvalCase
+from core.security import (
+    compute_email_hmac_signature,
+    compute_slack_signature,
+    generate_api_key,
+    sanitize_untrusted_text,
+)
+from worker.agent import normalize_webhook_payload
 from worker.tasks import prepare_run_for_replay
 
 app = typer.Typer(
@@ -150,8 +158,9 @@ async def _seed_demo_async(*, if_empty: bool = False) -> list[tuple[str, str, st
     ]
 
     provisioned: list[tuple[str, str, str, str]] = []
-    async with admin_session() as session:
-        for spec in demo_specs:
+    for spec in demo_specs:
+        org_id: UUID
+        async with admin_session() as session:
             org = (
                 await session.execute(select(Organization).where(Organization.slug == spec["slug"]))
             ).scalar_one_or_none()
@@ -159,35 +168,37 @@ async def _seed_demo_async(*, if_empty: bool = False) -> list[tuple[str, str, st
                 org = Organization(id=uuid4(), name=spec["name"], slug=spec["slug"])
                 session.add(org)
                 await session.flush()
+            org_id = org.id
 
             existing_key = (
                 await session.execute(
                     select(ApiKey)
-                    .where(ApiKey.org_id == org.id, ApiKey.is_active.is_(True))
+                    .where(ApiKey.org_id == org_id, ApiKey.is_active.is_(True))
                     .limit(1)
                 )
             ).scalar_one_or_none()
             if if_empty and existing_key is not None:
-                provisioned.append((spec["name"], spec["slug"], str(org.id), "(existing active key retained)"))
+                provisioned.append((spec["name"], spec["slug"], str(org_id), "(existing active key retained)"))
             else:
                 plaintext, prefix, key_hash = generate_api_key()
                 session.add(
                     ApiKey(
-                        org_id=org.id,
+                        org_id=org_id,
                         name=f"seed-{uuid4().hex[:6]}",
                         key_prefix=prefix,
                         key_hash=key_hash,
                         is_active=True,
                     )
                 )
-                provisioned.append((spec["name"], spec["slug"], str(org.id), plaintext))
+                provisioned.append((spec["name"], spec["slug"], str(org_id), plaintext))
 
+        async with tenant_session(org_id) as session:
             for domain, company, tier, arr, sla_min, repo, channel in spec["customers"]:
                 stmt = (
                     dialect_insert(session, Customer)
                     .values(
                         id=uuid4(),
-                        org_id=org.id,
+                        org_id=org_id,
                         domain=domain,
                         company_name=company,
                         tier=tier,
@@ -202,7 +213,7 @@ async def _seed_demo_async(*, if_empty: bool = False) -> list[tuple[str, str, st
 
             existing_evt = (
                 await session.execute(
-                    select(WebhookEvent).where(WebhookEvent.org_id == org.id).limit(1)
+                    select(WebhookEvent).where(WebhookEvent.org_id == org_id).limit(1)
                 )
             ).scalar_one_or_none()
             if existing_evt is None:
@@ -211,7 +222,7 @@ async def _seed_demo_async(*, if_empty: bool = False) -> list[tuple[str, str, st
                 session.add(
                     WebhookEvent(
                         id=dlq_evt_id,
-                        org_id=org.id,
+                        org_id=org_id,
                         provider="email",
                         provider_event_id=f"seed-dlq-{spec['slug']}",
                         payload={
@@ -230,7 +241,7 @@ async def _seed_demo_async(*, if_empty: bool = False) -> list[tuple[str, str, st
                 session.add(
                     AgentRun(
                         id=uuid4(),
-                        org_id=org.id,
+                        org_id=org_id,
                         webhook_event_id=dlq_evt_id,
                         status=RunStatus.DLQ,
                         model_used="gpt-4o-mini",
@@ -372,8 +383,10 @@ async def _replay_dlq_async(org_slug: str, run_id: str | None) -> list[str]:
         ).scalar_one_or_none()
         if org is None:
             raise typer.BadParameter(f"Unknown org_slug: {org_slug}")
+        org_id = org.id
 
-        stmt = select(AgentRun).where(AgentRun.org_id == org.id, AgentRun.status == RunStatus.DLQ)
+    async with tenant_session(org_id) as session:
+        stmt = select(AgentRun).where(AgentRun.org_id == org_id, AgentRun.status == RunStatus.DLQ)
         if run_id:
             stmt = stmt.where(AgentRun.id == UUID(run_id))
         runs = (await session.execute(stmt)).scalars().all()
@@ -383,12 +396,12 @@ async def _replay_dlq_async(org_slug: str, run_id: str | None) -> list[str]:
                 await session.execute(
                     select(WebhookEvent).where(
                         WebhookEvent.id == run.webhook_event_id,
-                        WebhookEvent.org_id == org.id,
+                        WebhookEvent.org_id == org_id,
                     )
                 )
             ).scalar_one()
             prepare_run_for_replay(run, evt)
-            to_enqueue.append((str(evt.id), str(org.id)))
+            to_enqueue.append((str(evt.id), str(org_id)))
 
     if to_enqueue:
         pool = await create_pool(settings.arq_redis_settings())
@@ -415,6 +428,100 @@ def replay_dlq(
     """Re-enqueue DLQ webhook events for an organization into arq."""
     replayed = asyncio.run(_replay_dlq_async(org_slug, run_id))
     console.print(f"[green]Requeued {len(replayed)} DLQ event(s) for {org_slug}:[/green] {replayed}")
+
+
+async def _export_eval_case_async(
+    *,
+    org_slug: str,
+    run_id: UUID,
+    expected_action: str,
+    expected_severity: str,
+    case_id: str | None,
+) -> EvalCase:
+    async with admin_session() as session:
+        org = (
+            await session.execute(select(Organization).where(Organization.slug == org_slug))
+        ).scalar_one_or_none()
+        if org is None:
+            raise typer.BadParameter(f"Unknown org_slug: {org_slug}")
+        org_id = org.id
+
+    async with tenant_session(org_id) as session:
+        row = (
+            await session.execute(
+                select(AgentRun, WebhookEvent)
+                .join(WebhookEvent, WebhookEvent.id == AgentRun.webhook_event_id)
+                .where(AgentRun.id == run_id, AgentRun.org_id == org_id)
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            raise typer.BadParameter(f"Run '{run_id}' not found for tenant '{org_slug}'")
+        run_obj, event_obj = row
+        normalized = normalize_webhook_payload(
+            org_id=org_id,
+            webhook_event_id=event_obj.id,
+            provider=event_obj.provider,  # type: ignore[arg-type]
+            provider_event_id=event_obj.provider_event_id,
+            payload=event_obj.payload,
+        )
+        customer_obj = None
+        if normalized.sender_domain:
+            customer_obj = (
+                await session.execute(
+                    select(Customer).where(
+                        Customer.org_id == org_id,
+                        func.lower(Customer.domain) == normalized.sender_domain,
+                    )
+                )
+            ).scalar_one_or_none()
+        cust_tier = str(customer_obj.tier) if customer_obj is not None else "starter"
+        cust_arr = int(customer_obj.arr_usd) if customer_obj is not None else 0
+        cust_sla = int(customer_obj.sla_minutes) if customer_obj is not None else 1440
+
+    await dispose_engines()
+    return EvalCase(
+        case_id=case_id or f"prod-{str(run_obj.id)[:8]}",
+        category=expected_action,
+        source=normalized.source,
+        sender_email=normalized.sender_email or "customer@example.com",
+        subject=sanitize_untrusted_text(normalized.subject or "(no subject)")[:180],
+        raw_text=sanitize_untrusted_text(normalized.raw_text)[:3000],
+        customer_tier=cust_tier,
+        customer_arr_usd=cust_arr,
+        sla_minutes=cust_sla,
+        expected_action=expected_action,  # type: ignore[arg-type]
+        expected_severity=expected_severity,  # type: ignore[arg-type]
+        is_injection=False,
+    )
+
+
+@app.command("export-eval-case")
+def export_eval_case(
+    org_slug: str = typer.Option(..., help="Organization slug"),
+    run_id: str = typer.Option(..., help="AgentRun UUID to export as a regression candidate"),
+    expected_action: str = typer.Option("create_issue", help="Expected TriageDecision action"),
+    expected_severity: str = typer.Option("sev2_high", help="Expected TriageDecision severity"),
+    case_id: str | None = typer.Option(None, help="Optional custom case_id"),
+    append_to: Path | None = typer.Option(
+        None, help="Optional JSONL dataset file to append the sanitized case to"
+    ),
+) -> None:
+    """Sanitize a real production/DLQ run trace into a candidate EvalCase JSONL entry."""
+    eval_case = asyncio.run(
+        _export_eval_case_async(
+            org_slug=org_slug,
+            run_id=UUID(run_id),
+            expected_action=expected_action,
+            expected_severity=expected_severity,
+            case_id=case_id,
+        )
+    )
+    serialized = json.dumps(eval_case.model_dump(mode="json", exclude_none=True), ensure_ascii=True)
+    if append_to is not None:
+        with append_to.open("a", encoding="utf-8") as handle:
+            handle.write(serialized + "\n")
+    console.print(serialized)
 
 
 if __name__ == "__main__":

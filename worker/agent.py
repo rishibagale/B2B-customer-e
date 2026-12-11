@@ -15,10 +15,23 @@ from mcp.client.streamable_http import streamable_http_client
 from core.config import Settings, get_settings
 from core.resilience import LLMRouter, TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
-from core.security import mint_internal_mcp_jwt, sanitize_inbound_text, sanitize_untrusted_text
-from core.telemetry import measure_latency
+from core.security import (
+    mint_internal_mcp_jwt,
+    sanitize_error_message,
+    sanitize_inbound_text,
+    sanitize_untrusted_text,
+)
+from core.telemetry import measure_latency, trace_span
 
 logger = logging.getLogger(__name__)
+
+
+def format_mcp_exception(exc: BaseException) -> str:
+    """Flatten BaseExceptionGroup wrappers into concrete root error messages."""
+    if isinstance(exc, BaseExceptionGroup):
+        parts = [format_mcp_exception(sub) for sub in exc.exceptions]
+        return "; ".join(parts)
+    return sanitize_error_message(f"{type(exc).__name__}: {exc}")
 
 
 def wrap_untrusted_message(event: NormalizedEscalationEvent) -> str:
@@ -67,7 +80,8 @@ def normalize_webhook_payload(
             channel_or_thread_id=sanitize_inbound_text(str(payload.get("thread_id") or "")),
         )
 
-    inner = payload.get("event") if isinstance(payload.get("event"), dict) else payload
+    raw_inner = payload.get("event")
+    inner = raw_inner if isinstance(raw_inner, dict) else payload
     sender_email = sanitize_inbound_text(str(inner.get("user_email") or inner.get("user") or ""))
     raw_text = sanitize_inbound_text(str(inner.get("text") or ""))
     first_line = raw_text.splitlines()[0][:120] if raw_text else "Slack escalation"
@@ -236,12 +250,15 @@ class EscalationAgent:
         phase: str,
         tool_calls_log: list[dict[str, Any]] | None,
     ) -> Any:
-        with measure_latency() as timer:
+        with measure_latency() as timer, trace_span(
+            f"mcp.{tool_name}", {"mcp.server": server_name, "mcp.phase": phase}
+        ):
             try:
                 result = await self.mcp_caller.call_tool(
                     server_url, jwt_token, tool_name, arguments
                 )
             except Exception as exc:
+                err_text = format_mcp_exception(exc)
                 if tool_calls_log is not None:
                     tool_calls_log.append(
                         {
@@ -250,10 +267,10 @@ class EscalationAgent:
                             "phase": phase,
                             "arguments": arguments,
                             "duration_ms": timer.elapsed_ms,
-                            "status": f"error: {exc}",
+                            "status": f"error: {err_text}",
                         }
                     )
-                raise
+                raise RuntimeError(err_text) from exc
         if tool_calls_log is not None:
             tool_calls_log.append(
                 {
@@ -310,17 +327,22 @@ class EscalationAgent:
 
         customer = default_customer_context(event.sender_domain, self.settings)
         recent_escalations: list[dict[str, Any]] = []
+        read_cache: dict[tuple[str, str], Any] = {}
         if event.sender_domain:
             try:
+                crm_args = {"domain": event.sender_domain}
                 crm_data = await self._traced_mcp_call(
                     server_name="crm-postgres-mcp",
                     server_url=self.settings.crm_mcp_url,
                     jwt_token=jwt_token,
                     tool_name="lookup_customer_by_domain",
-                    arguments={"domain": event.sender_domain},
+                    arguments=crm_args,
                     phase="mcp_enrichment",
                     tool_calls_log=tool_calls_log,
                 )
+                read_cache[
+                    ("lookup_customer_by_domain", json.dumps(crm_args, sort_keys=True))
+                ] = crm_data
                 if isinstance(crm_data, dict):
                     customer = CustomerContext.model_validate(
                         {
@@ -339,46 +361,59 @@ class EscalationAgent:
                         }
                     )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("CRM lookup_customer_by_domain failed: %s", exc)
+                logger.warning("CRM lookup_customer_by_domain failed: %s", format_mcp_exception(exc))
 
             try:
+                hist_args = {"domain": event.sender_domain, "limit": 5}
                 hist_data = await self._traced_mcp_call(
                     server_name="crm-postgres-mcp",
                     server_url=self.settings.crm_mcp_url,
                     jwt_token=jwt_token,
                     tool_name="get_recent_escalations",
-                    arguments={"domain": event.sender_domain, "limit": 5},
+                    arguments=hist_args,
                     phase="mcp_enrichment",
                     tool_calls_log=tool_calls_log,
                 )
+                read_cache[
+                    ("get_recent_escalations", json.dumps(hist_args, sort_keys=True))
+                ] = hist_data
                 if isinstance(hist_data, list):
                     recent_escalations = hist_data
             except Exception as exc:  # noqa: BLE001
-                logger.warning("CRM get_recent_escalations failed: %s", exc)
+                logger.warning("CRM get_recent_escalations failed: %s", format_mcp_exception(exc))
 
         existing_issues: list[dict[str, Any]] = []
         try:
+            search_args = {
+                "repo": customer.github_repo,
+                "query": event.subject[:80] or event.raw_text[:80],
+            }
             search_data = await self._traced_mcp_call(
                 server_name="github-slack-mcp",
                 server_url=self.settings.github_slack_mcp_url,
                 jwt_token=jwt_token,
                 tool_name="search_open_issues",
-                arguments={
-                    "repo": customer.github_repo,
-                    "query": event.subject[:80] or event.raw_text[:80],
-                },
+                arguments=search_args,
                 phase="mcp_enrichment",
                 tool_calls_log=tool_calls_log,
             )
+            read_cache[
+                ("search_open_issues", json.dumps(search_args, sort_keys=True))
+            ] = search_data
             if isinstance(search_data, dict):
                 existing_issues = list(search_data.get("issues", []))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("GitHub search_open_issues failed: %s", exc)
+            logger.warning("GitHub search_open_issues failed: %s", format_mcp_exception(exc))
 
         wrapped_message = wrap_untrusted_message(event)
 
         async def _tool_exec(name: str, args: dict[str, Any]) -> Any:
-            return await self._execute_read_tool(jwt_token, name, args, tool_calls_log)
+            cache_key = (name, json.dumps(args, sort_keys=True))
+            if cache_key in read_cache:
+                return read_cache[cache_key]
+            result = await self._execute_read_tool(jwt_token, name, args, tool_calls_log)
+            read_cache[cache_key] = result
+            return result
 
         outcome = await self.llm_router.route_triage(
             event,

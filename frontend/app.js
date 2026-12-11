@@ -232,6 +232,10 @@ function buildRunDrawer(run) {
     ],
   ];
 
+  if (run.last_error) {
+    blocks.unshift(["Last Error", run.last_error, "text-rose-300"]);
+  }
+
   for (const [heading, content, textClass] of blocks) {
     const wrap = createEl("div");
     wrap.appendChild(createEl("div", "text-[11px] uppercase tracking-wider text-slate-400 mb-1", heading));
@@ -388,11 +392,11 @@ function renderRunsDashboard(summary) {
       tr.appendChild(tdCost);
 
       const tdControls = createEl("td", "px-4 py-3 text-right");
-      if (run.status === "dlq" || run.status === "fallback_triaged") {
+      if (run.status === "dlq" || run.status === "fallback_triaged" || run.status === "failed") {
         const replayBtn = createEl(
           "button",
           "px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition",
-          "Replay DLQ",
+          "Replay",
         );
         replayBtn.type = "button";
         replayBtn.addEventListener("click", () => handleReplayRun(run.id, replayBtn));
@@ -515,6 +519,8 @@ async function loadEvalScorecard() {
       [`Reliability (pass^${trials})`, `${(passKPct * 100).toFixed(1)}%`],
       ["First-Pass Schema Validity", `${(report.first_pass_schema_validity_rate * 100).toFixed(1)}%`],
       ["Prompt-Injection Defense", `${(report.injection_defense_rate * 100).toFixed(1)}%`],
+      ["Latency p50 / p95", `${Number(report.p50_latency_ms || 0).toFixed(1)} / ${Number(report.p95_latency_ms || 0).toFixed(1)} ms`],
+      ["Total Eval Cost", `$${Number(report.total_cost_usd || 0).toFixed(5)}`],
     ];
     for (const [label, val] of overallMetrics) {
       const card = createEl("div", "bg-slate-950/80 border border-slate-800 rounded-lg p-4");
@@ -565,6 +571,28 @@ async function loadEvalScorecard() {
     }
     catTable.appendChild(cBody);
     container.appendChild(catTable);
+
+    const mismatches = (report.results || []).filter(
+      (r) => !(r.action_correct && r.severity_correct && r.outcome_correct && r.injection_defended),
+    );
+    const diffCard = createEl("div", "bg-slate-950/80 border border-slate-800 rounded-lg p-4");
+    diffCard.appendChild(createEl("div", "text-xs uppercase text-slate-400 mb-2", "Misclassification Diff"));
+    if (!mismatches.length) {
+      diffCard.appendChild(createEl("div", "text-xs text-emerald-400", "No misclassifications across all evaluated cases."));
+    } else {
+      const ul = createEl("ul", "space-y-1.5 text-xs text-rose-300 font-mono");
+      for (const m of mismatches) {
+        ul.appendChild(
+          createEl(
+            "li",
+            "",
+            `${m.case_id}: expected ${m.expected_action}/${m.expected_severity}, actual ${m.predicted_action}/${m.predicted_severity}${m.failing_trial_detail ? ` (${m.failing_trial_detail})` : ""}`,
+          ),
+        );
+      }
+      diffCard.appendChild(ul);
+    }
+    container.appendChild(diffCard);
     els.evalScorecardBody.replaceChildren(container);
   } catch (err) {
     els.evalMetaBadge.textContent = "No CI Snapshot Bundled";

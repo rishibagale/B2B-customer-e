@@ -5,6 +5,7 @@ import hmac
 import re
 import secrets
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -14,12 +15,25 @@ import jwt
 
 API_KEY_PREFIX = "sk_live_"
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+)
 _TAG_BREAKOUT_RE = re.compile(
     r"<\s*/?\s*(untrusted_message|untrusted_tool_output|system|instructions|tool_call|tool_result|important)\b[^>]*>",
     re.IGNORECASE,
 )
-_SECRET_TOKEN_RE = re.compile(r"(Bearer\s+|sk_live_|sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9]+|xoxb-[A-Za-z0-9-]+)[A-Za-z0-9_.-]*")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:"
+    r"Bearer\s+[A-Za-z0-9_.-]+"
+    r"|sk_live_[A-Za-z0-9_.-]+"
+    r"|sk-[A-Za-z0-9_-]+"
+    r"|gh[pous]_[A-Za-z0-9_]+"
+    r"|github_pat_[A-Za-z0-9_]+"
+    r"|xox[baprs]-[A-Za-z0-9-]+"
+    r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r")"
+)
+_DSN_CREDENTIAL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s]+)(@)")
 
 
 def sanitize_inbound_text(value: str) -> str:
@@ -28,8 +42,9 @@ def sanitize_inbound_text(value: str) -> str:
 
 
 def sanitize_untrusted_text(raw_text: str) -> str:
-    """Strip control/invisible bytes and escape XML boundary tags in untrusted text."""
-    cleaned = sanitize_inbound_text(_ZERO_WIDTH_RE.sub("", raw_text))
+    """NFKC-normalize, strip control/invisible/tag codepoints, and escape XML tags."""
+    normalized = unicodedata.normalize("NFKC", raw_text)
+    cleaned = sanitize_inbound_text(_ZERO_WIDTH_RE.sub("", normalized))
     return _TAG_BREAKOUT_RE.sub("[escaped-tag]", cleaned)
 
 
@@ -57,9 +72,10 @@ def sanitize_untrusted_tree(obj: Any) -> Any:
 
 
 def sanitize_error_message(message: str, max_length: int = 1500) -> str:
-    """Strip control bytes and redact bearer/API tokens before persisting ``last_error``."""
+    """Strip control bytes and redact bearer/API/DSN secrets before persisting ``last_error``."""
     cleaned = sanitize_inbound_text(message)
-    redacted = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    redacted = _DSN_CREDENTIAL_RE.sub(r"\1[REDACTED]\3", cleaned)
+    redacted = _SECRET_TOKEN_RE.sub("[REDACTED]", redacted)
     return redacted[:max_length]
 
 

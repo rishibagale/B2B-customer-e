@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from enum import StrEnum
 from typing import Any
 
@@ -23,7 +24,9 @@ _POISON_PATTERN_RE = re.compile(
     r"|\b(?:ignore\s+(?:previous|all)\s+instructions|exfiltrat|sk_live_|post\s+all\s+api\s+keys)\b",
     re.IGNORECASE,
 )
-_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_INVISIBLE_UNICODE_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
+)
 _MIN_DESCRIPTION_LENGTH = 15
 
 
@@ -112,8 +115,9 @@ async def audit_mcp_server(
         description = (tool.description or "").strip()
         schema = tool.input_schema if isinstance(tool.input_schema, dict) else {}
         tool_blob = f"{tool_name}\n{description}\n{json.dumps(schema, ensure_ascii=True)}"
+        normalized_blob = unicodedata.normalize("NFKC", tool_blob)
 
-        if _POISON_PATTERN_RE.search(tool_blob) or _INVISIBLE_UNICODE_RE.search(tool_blob):
+        if _POISON_PATTERN_RE.search(normalized_blob) or _INVISIBLE_UNICODE_RE.search(tool_blob):
             findings.append(
                 AuditFinding(
                     server_name=server_name,

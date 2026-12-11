@@ -2,8 +2,9 @@
 
 import json
 import time
+from collections.abc import Awaitable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
 import httpx
@@ -32,6 +33,28 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 router = APIRouter(tags=["dashboard"])
 
 _DEMO_RATE_WINDOW_SECONDS = 60
+_INCR_WITH_TTL_LUA = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 or redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return current
+"""
+
+
+@runtime_checkable
+class _LuaEvalPool(Protocol):
+    def eval(self, script: str, numkeys: int, *keys_and_args: str) -> Awaitable[Any]: ...
+
+
+async def _atomic_rate_limit_incr(arq_pool: Any, rate_key: str, window_seconds: int) -> int:
+    """Increment rate-limit counter atomically with TTL recovery for real Redis and mocks."""
+    if isinstance(arq_pool, _LuaEvalPool):
+        return int(await arq_pool.eval(_INCR_WITH_TTL_LUA, 1, rate_key, str(window_seconds)))
+    current = int(await arq_pool.incr(rate_key))
+    if current == 1:
+        await arq_pool.expire(rate_key, window_seconds)
+    return current
 
 
 def _resolve_client_ip(request: Request) -> str:
@@ -158,9 +181,9 @@ async def simulate_demo_webhook(
 
     client_ip = _resolve_client_ip(request)
     rate_key = f"demo:rl:{client_ip}"
-    current_count = int(await arq_pool.incr(rate_key))
-    if current_count == 1:
-        await arq_pool.expire(rate_key, _DEMO_RATE_WINDOW_SECONDS)
+    current_count = await _atomic_rate_limit_incr(
+        arq_pool, rate_key, _DEMO_RATE_WINDOW_SECONDS
+    )
     if current_count > settings.demo_rate_limit_per_minute:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

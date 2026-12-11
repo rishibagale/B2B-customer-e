@@ -533,7 +533,9 @@ async def test_duplicate_storm_and_midflight_crash_recovery(
                     ).scalars().all()
                 by_type = {a.action_type: a for a in mid_actions}
                 assert by_type["create_issue"].status == ActionStatus.COMPLETED
-                assert by_type["create_issue"].response_payload["issue_number"] == 4202
+                create_payload = by_type["create_issue"].response_payload
+                assert create_payload is not None
+                assert create_payload["issue_number"] == 4202
                 assert by_type["slack_alert"].status == ActionStatus.FAILED
 
                 recovered = await execute_webhook_event(
@@ -556,4 +558,6 @@ async def test_duplicate_storm_and_midflight_crash_recovery(
                         )
                     ).scalars().all()
                 assert [r.status for r in runs] == [RunStatus.FAILED, RunStatus.SUCCEEDED]
+                assert runs[0].decision_json is not None
+                assert runs[0].total_cost_usd > 0
                 assert runs[-1].attempt_count == 2

@@ -81,8 +81,64 @@ jobs:
       - name: Run Ruff strict lint checks
         run: uv run --no-sync ruff check .
 
+      - name: Run Pyright static type checks
+        run: uv run --no-sync pyright core api worker mcp_servers cli evals scripts tests
+
+      - name: Check frontend SPA syntax
+        run: node --check frontend/app.js
+
       - name: Apply Alembic migrations (Postgres RLS + app_user)
         run: uv run --no-sync alembic upgrade head
+
+      - name: Verify Non-Superuser PaaS Table-Owner RLS (Render Parity)
+        run: |
+          uv run --no-sync python - <<'PY'
+          import asyncio, asyncpg, os
+          from subprocess import run
+
+          async def setup():
+              conn = await asyncpg.connect("postgresql://postgres:postgres@127.0.0.1:5432/escalation_engine")
+              await conn.execute("DROP DATABASE IF EXISTS paas_parity;")
+              await conn.execute("DROP ROLE IF EXISTS paas_owner;")
+              await conn.execute("CREATE ROLE paas_owner LOGIN PASSWORD 'paas_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;")
+              await conn.execute("CREATE DATABASE paas_parity OWNER paas_owner;")
+              await conn.close()
+
+          asyncio.run(setup())
+          env = {
+              **os.environ,
+              "DATABASE_URL": "postgresql+asyncpg://paas_owner:paas_pass@127.0.0.1:5432/paas_parity",
+              "DATABASE_ADMIN_URL": "",
+          }
+          for cmd in (
+              ["uv", "run", "--no-sync", "alembic", "upgrade", "head"],
+              ["uv", "run", "--no-sync", "python", "-m", "cli.main", "seed-demo", "--if-empty"],
+          ):
+              res = run(cmd, env=env, check=False)
+              if res.returncode != 0:
+                  raise SystemExit(res.returncode)
+
+          async def verify():
+              conn = await asyncpg.connect("postgresql://paas_owner:paas_pass@127.0.0.1:5432/paas_parity")
+              try:
+                  unscoped_customers = await conn.fetchval("SELECT count(*) FROM customers;")
+                  assert unscoped_customers == 0, f"FORCE RLS leaked customers to table owner: {unscoped_customers}"
+                  key_hash = await conn.fetchval("SELECT key_hash FROM api_keys WHERE is_active = true LIMIT 1;")
+                  assert key_hash is not None
+                  resolved = await conn.fetch("SELECT org_id, org_slug, api_key_id FROM resolve_api_key($1);", key_hash)
+                  assert len(resolved) == 1, f"resolve_api_key blocked on PaaS owner: {resolved}"
+              finally:
+                  await conn.close()
+                  admin = await asyncpg.connect("postgresql://postgres:postgres@127.0.0.1:5432/escalation_engine")
+                  try:
+                      await admin.execute("DROP DATABASE IF EXISTS paas_parity;")
+                      await admin.execute("DROP ROLE IF EXISTS paas_owner;")
+                  finally:
+                      await admin.close()
+
+          asyncio.run(verify())
+          print("Non-superuser PaaS owner RLS + resolve_api_key check passed cleanly.")
+          PY
 
       - name: Seed demo tenants idempotently
         run: uv run --no-sync python -m cli.main seed-demo --if-empty
@@ -94,44 +150,128 @@ jobs:
         run: uv run --no-sync python -m mcp_servers.audit --fail-on high
 
       - name: Generate 42-case evaluation scorecard
-        run: uv run --no-sync python -m evals.benchmark --mode offline
+        run: uv run --no-sync python -m evals.benchmark --mode offline --fail-below 1.0
 
-      - name: Execute combined backend stack smoke check (MCPs + arq + FastAPI)
+      - name: Execute combined backend stack smoke check (MCPs + arq + FastAPI + Mock LLM)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_live_smoke }}
         run: |
           chmod +x scripts/start_combined.sh
-          uv run --no-sync bash -c '
-            ./scripts/start_combined.sh >/tmp/combined.log 2>&1 &
-            LAUNCH_PID=$!
-            cleanup() { kill -TERM "$LAUNCH_PID" 2>/dev/null || true; wait "$LAUNCH_PID" 2>/dev/null || true; }
-            trap cleanup EXIT
+          uv run --no-sync python - <<'PY'
+          import json, os, signal, subprocess, sys, threading, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          import httpx
 
-            for i in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then
-                break
-              fi
-              sleep 1
-            done
+          class MockOpenAI(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  _ = self.rfile.read(length)
+                  resp = {
+                      "choices": [{
+                          "message": {
+                              "role": "assistant",
+                              "content": json.dumps({
+                                  "action": "escalate_sla",
+                                  "severity": "sev1_critical",
+                                  "customer_domain": "stripe-enterprise.com",
+                                  "existing_issue_number": None,
+                                  "issue_title": "SEV1 Enterprise outage",
+                                  "issue_body": "Verified via mock OpenAI smoke check.",
+                                  "slack_summary": "[sev1_critical] Stripe Enterprise SLA outage",
+                                  "reasoning": "Matched Enterprise tier via CRM MCP enrichment."
+                              })
+                          }
+                      }],
+                      "usage": {"prompt_tokens": 100, "completion_tokens": 40}
+                  }
+                  body = json.dumps(resp).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
 
-            curl -fsS http://127.0.0.1:8000/healthz | grep -q "\"status\":\"ok\""
-            SIM_OUT=$(curl -fsS -X POST http://127.0.0.1:8000/dashboard/simulate \
-              -H "Content-Type: application/json" \
-              -d "{\"tenant_slug\":\"acme-cloud\",\"provider\":\"email\",\"scenario\":\"enterprise-bug\"}")
-            API_KEY=$(python3 -c "import json, sys; print(json.loads(sys.argv[1])[\"api_key\"])" "$SIM_OUT")
+          srv = ThreadingHTTPServer(("127.0.0.1", 9999), MockOpenAI)
+          threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-            for i in $(seq 1 20); do
-              RUNS_JSON=$(curl -fsS http://127.0.0.1:8000/api/runs -H "Authorization: Bearer $API_KEY")
-              if python3 -c "import json, sys; data = json.loads(sys.argv[1]); sys.exit(0 if any(r.get(\"status\") in (\"succeeded\", \"fallback_triaged\") for r in data.get(\"runs\", [])) else 1)" "$RUNS_JSON"; then
-                echo "Smoke run completed via full MCP + arq + PostgreSQL RLS pipeline."
-                exit 0
-              fi
-              sleep 1
-            done
+          env = {
+              **os.environ,
+              "LLM_PROVIDER_MODE": "openai",
+              "OPENAI_API_KEY": "sk-ci-smoke",
+              "OPENAI_BASE_URL": "http://127.0.0.1:9999/v1",
+              "WORKER_MAX_TRIES": "1",
+          }
+          log_f = open("/tmp/combined.log", "wb")
+          proc = subprocess.Popen(["./scripts/start_combined.sh"], env=env, stdout=log_f, stderr=subprocess.STDOUT)
+          try:
+              for _ in range(30):
+                  try:
+                      if httpx.get("http://127.0.0.1:8000/healthz", timeout=2.0).status_code == 200:
+                          break
+                  except Exception:
+                      pass
+                  time.sleep(1)
+              else:
+                  raise RuntimeError("FastAPI /healthz did not become ready")
 
-            cat /tmp/combined.log >&2 || true
-            echo "Smoke run did not reach succeeded status in time: $RUNS_JSON" >&2
-            exit 1
-          '
+              sim = httpx.post("http://127.0.0.1:8000/dashboard/simulate", json={"tenant_slug": "acme-cloud", "provider": "email", "scenario": "enterprise-bug"}, timeout=5.0).json()
+              api_key = sim["api_key"]
+              sim_evt_id = sim["event_id"]
+              headers = {"Authorization": f"Bearer {api_key}"}
+
+              runs = []
+              matched = None
+              for _ in range(20):
+                  runs = httpx.get("http://127.0.0.1:8000/api/runs", headers=headers, timeout=5.0).json().get("runs", [])
+                  matched = next(
+                      (
+                          r
+                          for r in runs
+                          if r.get("webhook_event_id") == sim_evt_id
+                          and r.get("status") == "succeeded"
+                          and r.get("action_taken") == "escalate_sla"
+                      ),
+                      None,
+                  )
+                  if matched is not None:
+                      break
+                  time.sleep(1)
+              else:
+                  raise RuntimeError(f"Expected succeeded run {sim_evt_id} via mock OpenAI + CRM MCP, got: {runs}")
+
+              crm_calls = [c for c in matched.get("mcp_tool_calls", []) if c.get("tool") == "lookup_customer_by_domain" and c.get("status") == "ok"]
+              assert crm_calls, f"CRM MCP lookup failed during smoke check: {matched.get('mcp_tool_calls')}"
+
+              fault = httpx.post("http://127.0.0.1:8000/dashboard/simulate", json={"tenant_slug": "acme-cloud", "provider": "email", "scenario": "provider-fault"}, timeout=5.0).json()
+              fault_evt = fault["event_id"]
+              dlq_run = None
+              for _ in range(20):
+                  runs = httpx.get("http://127.0.0.1:8000/api/runs", headers=headers, timeout=5.0).json().get("runs", [])
+                  dlq_run = next((r for r in runs if r.get("webhook_event_id") == fault_evt and r.get("status") == "dlq"), None)
+                  if dlq_run:
+                      break
+                  time.sleep(1)
+              assert dlq_run is not None, "provider-fault did not transition to dlq"
+
+              rep = httpx.post(f"http://127.0.0.1:8000/api/runs/{dlq_run['id']}/replay", headers=headers, timeout=5.0)
+              assert rep.status_code == 202, rep.text
+              for _ in range(20):
+                  runs = httpx.get("http://127.0.0.1:8000/api/runs", headers=headers, timeout=5.0).json().get("runs", [])
+                  if any(r.get("id") == dlq_run["id"] and r.get("status") == "succeeded" for r in runs):
+                      break
+                  time.sleep(1)
+              else:
+                  raise RuntimeError("Replayed DLQ run did not recover to succeeded")
+              print("Smoke check passed: live CRM MCP + mock LLM + provider-fault DLQ + replay verified.")
+          except Exception:
+              log_f.close()
+              sys.stderr.write(open("/tmp/combined.log", errors="replace").read())
+              raise
+          finally:
+              proc.send_signal(signal.SIGTERM)
+              proc.wait(timeout=10)
+              srv.shutdown()
+          PY
 
       - name: Upload eval scorecard artifact for GitHub Pages
         uses: actions/upload-artifact@v4

@@ -35,7 +35,26 @@ echo "[start_combined] Starting GitHub/Slack MCP server on 127.0.0.1:8002..."
 uvicorn mcp_servers.github_slack_mcp:app --host 127.0.0.1 --port 8002 &
 PIDS+=($!)
 
-sleep 2
+echo "[start_combined] Waiting for MCP servers on 127.0.0.1:8001 and 127.0.0.1:8002..."
+python - <<'PY'
+import sys, time, urllib.request
+deadline = time.monotonic() + 20.0
+urls = ("http://127.0.0.1:8001/healthz", "http://127.0.0.1:8002/healthz")
+pending = set(urls)
+while pending and time.monotonic() < deadline:
+    for url in list(pending):
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    pending.discard(url)
+        except Exception:
+            pass
+    if pending:
+        time.sleep(0.25)
+if pending:
+    print(f"[start_combined] MCP readiness timeout: {sorted(pending)}", file=sys.stderr)
+    sys.exit(1)
+PY
 
 echo "[start_combined] Starting arq background worker..."
 arq worker.main.WorkerSettings &

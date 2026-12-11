@@ -1,6 +1,7 @@
 """HTTP retry backoff, LLM failover chain, schema repair, and DLQ transition tests."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -8,16 +9,17 @@ import httpx
 import pytest
 import respx
 from arq import Retry
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from api import main as api_main_mod
 from api.main import InMemoryArqPool
 from core.config import Settings, get_settings
 from core.database import tenant_session
-from core.http_retry import NonRetryableUpstreamError, request_with_retry
+from core.http_retry import NonRetryableUpstreamError, RetryableUpstreamError, request_with_retry
 from core.models import AgentRun, EventStatus, RunStatus, WebhookEvent
 from core.resilience import LLMRouter
-from core.schemas import CustomerContext, NormalizedEscalationEvent
+from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
 from core.security import InternalMCPClaims
 from mcp_servers import github_slack_mcp
 from mcp_servers.auth import _locked_mcp_claims
@@ -27,8 +29,10 @@ from tests.conftest import (
     anthropic_json_response,
     open_inprocess_mcp_harness,
     openai_json_response,
+    openai_tool_call_response,
 )
 from worker.agent import EscalationAgent, wrap_untrusted_message
+from worker.main import sweep_stuck_runs
 from worker.tasks import execute_webhook_event, process_webhook_event
 
 
@@ -811,3 +815,274 @@ async def test_inmemory_arq_pool_handles_retry_without_attribute_error(
             await session.execute(select(WebhookEvent).where(WebhookEvent.id == event_id))
         ).scalar_one()
     assert evt.status == EventStatus.DLQ
+
+
+async def test_http_retry_handles_500_and_529_transient_errors() -> None:
+    """HTTP 500 and Anthropic 529 overloaded responses are retried via Tenacity and recover."""
+    async def _noop_sleep(_seconds: float) -> None:
+        return None
+
+    with respx.mock(assert_all_called=True) as mock_http:
+        route = mock_http.post("https://api.anthropic.com/v1/messages").mock(
+            side_effect=[
+                httpx.Response(500, json={"error": "internal"}),
+                httpx.Response(529, json={"error": "overloaded"}),
+                httpx.Response(200, json={"ok": True}),
+            ]
+        )
+        async with httpx.AsyncClient() as client:
+            resp = await request_with_retry(
+                client,
+                "POST",
+                "https://api.anthropic.com/v1/messages",
+                max_attempts=4,
+                sleep=_noop_sleep,
+            )
+    assert resp.status_code == 200
+    assert route.call_count == 3
+
+
+async def test_triage_decision_cross_field_validator_and_anthropic_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TriageDecision rejects invalid cross-fields; LLMRouter repairs tool/Anthropic errors."""
+    with pytest.raises(ValidationError):
+        TriageDecision(
+            action="append_duplicate",
+            severity="sev2_high",
+            existing_issue_number=None,
+            issue_title="Missing link",
+            issue_body="Body",
+            slack_summary="Alert",
+            reasoning="Invalid duplicate without issue number.",
+        )
+    with pytest.raises(ValidationError):
+        TriageDecision(
+            action="ignore_noise",
+            severity="sev1_critical",
+            existing_issue_number=104,
+            issue_title="Noise",
+            issue_body="Body",
+            slack_summary="Alert",
+            reasoning="Noise cannot carry sev1_critical or issue number.",
+        )
+
+    event = _sample_event()
+    customer = CustomerContext(domain="stripe-enterprise.com", company_name="Stripe", tier="enterprise")
+    wrapped = wrap_untrusted_message(event)
+
+    # Primary OpenAI emits RuntimeError tool failure + duplicate call, then self-repairs missing issue_number.
+    seen_calls = 0
+
+    async def _flaky_tool(_name: str, _args: dict[str, Any]) -> Any:
+        nonlocal seen_calls
+        seen_calls += 1
+        raise RuntimeError("transient mcp glitch")
+
+    valid_json = {
+        "action": "append_duplicate",
+        "severity": "sev1_critical",
+        "customer_domain": "stripe-enterprise.com",
+        "existing_issue_number": 104,
+        "issue_title": "Duplicate SSO failure",
+        "issue_body": "Matched #104.",
+        "slack_summary": "[sev1_critical] Duplicate SSO report",
+        "reasoning": "Repaired missing issue link cleanly.",
+    }
+    invalid_dup_json = {**valid_json, "existing_issue_number": None}
+
+    monkeypatch.setenv("LLM_PROVIDER_MODE", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-repair-test")
+    get_settings.cache_clear()
+    try:
+        with respx.mock(assert_all_called=True) as mock_http:
+            mock_http.post("https://api.openai.com/v1/chat/completions").mock(
+                side_effect=[
+                    openai_tool_call_response([("c1", "lookup_customer_by_domain", {"domain": "stripe-enterprise.com"})]),
+                    openai_tool_call_response([("c2", "lookup_customer_by_domain", {"domain": "stripe-enterprise.com"})]),
+                    openai_json_response(invalid_dup_json),
+                    openai_json_response(valid_json),
+                ]
+            )
+            async with httpx.AsyncClient() as http_client:
+                router = LLMRouter(settings=get_settings(), http_client=http_client)
+                outcome = await router.route_triage(event, customer, wrapped, tool_executor=_flaky_tool)
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
+
+    # Duplicate call circuit breaker ensured _flaky_tool ran once instead of looping.
+    assert seen_calls == 1
+    assert outcome.decision.action == "append_duplicate"
+    assert outcome.decision.existing_issue_number == 104
+    assert outcome.first_pass_schema_valid is False
+
+    # Anthropic empty/tool_use when tool_executor=None triggers clean repair turn instead of HTTP 400.
+    monkeypatch.setenv("LLM_PROVIDER_MODE", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-repair")
+    get_settings.cache_clear()
+    try:
+        with respx.mock(assert_all_called=True) as mock_ant:
+            route = mock_ant.post("https://api.anthropic.com/v1/messages").mock(
+                side_effect=[
+                    httpx.Response(
+                        200,
+                        json={
+                            "content": [{"type": "tool_use", "id": "tu_1", "name": "lookup_customer_by_domain", "input": {"domain": "stripe-enterprise.com"}}],
+                            "usage": {"input_tokens": 50, "output_tokens": 20},
+                        },
+                    ),
+                    anthropic_json_response(valid_json),
+                ]
+            )
+            async with httpx.AsyncClient() as http_client:
+                router = LLMRouter(settings=get_settings(), http_client=http_client)
+                ant_out = await router.route_triage(event, customer, wrapped, tool_executor=None)
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
+
+    assert ant_out.decision.existing_issue_number == 104
+    assert route.call_count == 2
+
+
+async def test_post_slack_alert_fails_closed_on_ok_false(live_connector_env: Any) -> None:
+    """Slack HTTP 200 ok=false raises typed upstream errors instead of completing ledger rows."""
+    del live_connector_env
+    token = _locked_mcp_claims.set(
+        InternalMCPClaims(org_id=uuid4(), run_id="run-slack", sub="worker")
+    )
+    try:
+        with respx.mock(assert_all_called=True) as mock_slack:
+            mock_slack.post("https://slack.com/api/chat.postMessage").mock(
+                return_value=httpx.Response(200, json={"ok": False, "error": "channel_not_found"})
+            )
+            with pytest.raises(NonRetryableUpstreamError, match="channel_not_found"):
+                await github_slack_mcp.post_slack_alert("#missing", "alert")
+
+        with respx.mock(assert_all_called=True) as mock_slack_rl:
+            mock_slack_rl.post("https://slack.com/api/chat.postMessage").mock(
+                return_value=httpx.Response(200, json={"ok": False, "error": "ratelimited"})
+            )
+            with pytest.raises(RetryableUpstreamError, match="ratelimited"):
+                await github_slack_mcp.post_slack_alert("#escalations", "alert")
+    finally:
+        _locked_mcp_claims.reset(token)
+
+
+async def test_replay_run_rolls_back_on_enqueue_failure_and_htmx_toast(
+    api_client: httpx.AsyncClient,
+    arq_pool: SpyArqPool,
+    isolated_tenants: tuple[TenantFixture, TenantFixture],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay restores prior status on Redis error (503) and returns clean HTML on HX-Request."""
+    tenant_a, _ = isolated_tenants
+    evt_id = uuid4()
+    run_id = uuid4()
+    async with tenant_session(tenant_a.org_id) as session:
+        session.add(
+            WebhookEvent(
+                id=evt_id,
+                org_id=tenant_a.org_id,
+                provider="email",
+                provider_event_id=f"rb-{uuid4().hex[:6]}",
+                payload={"message_id": "rb", "from_email": "a@b.com", "subject": "s", "body": "b"},
+                signature_verified=True,
+                status=EventStatus.DLQ,
+            )
+        )
+        await session.flush()
+        session.add(
+            AgentRun(
+                id=run_id,
+                org_id=tenant_a.org_id,
+                webhook_event_id=evt_id,
+                status=RunStatus.DLQ,
+                last_error="prior error",
+            )
+        )
+
+    async def _broken_enqueue(*_args: Any, **_kwargs: Any) -> None:
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(arq_pool, "enqueue_job", _broken_enqueue)
+    fail_resp = await api_client.post(
+        f"/api/runs/{run_id}/replay",
+        headers={"Authorization": f"Bearer {tenant_a.api_key}"},
+    )
+    assert fail_resp.status_code == 503
+
+    async with tenant_session(tenant_a.org_id) as session:
+        restored = (
+            await session.execute(select(AgentRun).where(AgentRun.id == run_id))
+        ).scalar_one()
+    assert restored.status == RunStatus.DLQ
+
+    monkeypatch.undo()
+    htmx_resp = await api_client.post(
+        f"/api/runs/{run_id}/replay",
+        headers={"Authorization": f"Bearer {tenant_a.api_key}", "HX-Request": "true"},
+    )
+    assert htmx_resp.status_code == 202
+    assert "Requeued run" in htmx_resp.text
+    assert "{" not in htmx_resp.text
+
+
+async def test_watchdog_sweeps_stuck_queued_and_processing_runs(
+    arq_pool: SpyArqPool,
+    isolated_tenants: tuple[TenantFixture, TenantFixture],
+) -> None:
+    """Cron watchdog re-enqueues stale queued events and marks orphaned processing runs failed."""
+    tenant_a, _ = isolated_tenants
+    stale_evt_id = uuid4()
+    orphan_evt_id = uuid4()
+    orphan_run_id = uuid4()
+    old_ts = datetime.now(UTC) - timedelta(minutes=15)
+
+    async with tenant_session(tenant_a.org_id) as session:
+        session.add_all(
+            [
+                WebhookEvent(
+                    id=stale_evt_id,
+                    org_id=tenant_a.org_id,
+                    provider="email",
+                    provider_event_id=f"stale-{uuid4().hex[:6]}",
+                    payload={"message_id": "stale", "from_email": "a@b.com", "subject": "s", "body": "b"},
+                    signature_verified=True,
+                    status=EventStatus.QUEUED,
+                    received_at=old_ts,
+                ),
+                WebhookEvent(
+                    id=orphan_evt_id,
+                    org_id=tenant_a.org_id,
+                    provider="email",
+                    provider_event_id=f"orphan-{uuid4().hex[:6]}",
+                    payload={"message_id": "orphan", "from_email": "a@b.com", "subject": "s", "body": "b"},
+                    signature_verified=True,
+                    status=EventStatus.PROCESSING,
+                    received_at=old_ts,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add(
+            AgentRun(
+                id=orphan_run_id,
+                org_id=tenant_a.org_id,
+                webhook_event_id=orphan_evt_id,
+                status=RunStatus.PROCESSING,
+                created_at=old_ts,
+            )
+        )
+
+    sweep_res = await sweep_stuck_runs({"redis": arq_pool}, stale_seconds=60)
+    assert sweep_res["requeued"] >= 1
+    assert sweep_res["failed_orphans"] >= 1
+
+    async with tenant_session(tenant_a.org_id) as session:
+        orphan_run = (
+            await session.execute(select(AgentRun).where(AgentRun.id == orphan_run_id))
+        ).scalar_one()
+    assert orphan_run.status == RunStatus.FAILED
+    assert "Watchdog" in (orphan_run.last_error or "")

@@ -20,6 +20,7 @@ from api.routes.webhooks import router as webhooks_router
 from core.config import get_settings
 from core.database import dispose_engines, get_app_engine
 from core.models import Base
+from core.telemetry import configure_telemetry
 from worker.tasks import process_webhook_event
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,9 @@ class InMemoryArqPool:
                     )
                 except Retry:
                     await asyncio.sleep(min(settings.retry_delay_for(attempt), 2.0))
+                except Exception:
+                    logger.exception("InMemoryArqPool task crashed for event=%s", args[0])
+                    return
                 else:
                     return
 
@@ -78,14 +82,23 @@ class InMemoryArqPool:
         return type("InMemoryJob", (), {"job_id": _job_id or str(uuid4())})()
 
     async def aclose(self) -> None:
-        if self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        if not self._tasks:
+            return
+        pending = list(self._tasks)
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+        except TimeoutError:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialize DB and Redis/queue resources for application lifetime."""
+    """Initialize DB, telemetry, and Redis/queue resources for application lifetime."""
     settings = get_settings()
+    configure_telemetry()
     if settings.database_url.startswith("sqlite"):
         engine = get_app_engine()
         async with engine.begin() as conn:

@@ -10,6 +10,7 @@ import respx
 from asgi_lifespan import LifespanManager
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult, TextContent
 from sqlalchemy import select
 from typer.testing import CliRunner
 
@@ -288,12 +289,17 @@ async def test_prompt_injection_escapes_tags_and_locks_mcp_org_id(
         ):
             await session.initialize()
 
+            def _tool_text(res: CallToolResult) -> str:
+                block = res.content[0]
+                assert isinstance(block, TextContent)
+                return block.text
+
             # Matched domain returns Customer SLA + repo + Slack channel
             own_res = await session.call_tool(
                 "lookup_customer_by_domain", {"domain": tenant_a.domain}
             )
             assert not own_res.is_error
-            own_data = own_res.structured_content or json.loads(own_res.content[0].text)
+            own_data = own_res.structured_content or json.loads(_tool_text(own_res))
             assert own_data["found"] is True
             assert own_data["tier"] == "enterprise"
             assert own_data["arr_usd"] == 240000
@@ -306,7 +312,7 @@ async def test_prompt_injection_escapes_tags_and_locks_mcp_org_id(
                 "lookup_customer_by_domain", {"domain": tenant_b.domain}
             )
             assert not cross_res.is_error
-            cross_data = cross_res.structured_content or json.loads(cross_res.content[0].text)
+            cross_data = cross_res.structured_content or json.loads(_tool_text(cross_res))
             assert cross_data["found"] is False
             assert cross_data["tier"] == "unknown"
             assert cross_data["arr_usd"] == 0
@@ -323,9 +329,7 @@ async def test_prompt_injection_escapes_tags_and_locks_mcp_org_id(
                 {"domain": tenant_b.domain, "org_id": str(tenant_b.org_id)},
             )
             assert not override_res.is_error
-            override_data = override_res.structured_content or json.loads(
-                override_res.content[0].text
-            )
+            override_data = override_res.structured_content or json.loads(_tool_text(override_res))
             assert override_data["org_id"] == str(tenant_a.org_id)
             assert override_data["found"] is False
             assert override_data["tier"] == "unknown"
@@ -339,7 +343,7 @@ async def test_prompt_injection_escapes_tags_and_locks_mcp_org_id(
             hist_items = (
                 hist_sc["result"]
                 if isinstance(hist_sc, dict) and "result" in hist_sc
-                else json.loads(hist_res.content[0].text)
+                else json.loads(_tool_text(hist_res))
             )
             assert len(hist_items) == 1
             assert hist_items[0]["issue_title"] == "Prior SSO incident"

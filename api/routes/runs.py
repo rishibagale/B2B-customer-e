@@ -1,17 +1,20 @@
 """Tenant-scoped AgentRun queries and replay endpoints."""
 
+import html
 import math
 from collections import defaultdict
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse
 from sqlalchemy import desc, select
 
 from api.deps import ArqPoolDep, TenantDep
 from core.database import tenant_session
 from core.models import AgentRun, OutboundAction, RunStatus, WebhookEvent
 from core.schemas import AgentRunRead, OutboundActionRead, ReplayResponse, RunsListResponse
+from core.security import sanitize_error_message
 from worker.tasks import prepare_run_for_replay
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -229,13 +232,15 @@ async def get_run(
 @router.post(
     "/{run_id}/replay",
     status_code=status.HTTP_202_ACCEPTED,
+    response_model=None,
 )
 async def replay_run(
     run_id: UUID,
+    request: Request,
     tenant: TenantDep,
     arq_pool: ArqPoolDep,
-) -> ReplayResponse:
-    """Re-enqueue a failed or fallback-triaged run into arq."""
+) -> ReplayResponse | HTMLResponse:
+    """Re-enqueue a failed, dlq, or fallback-triaged run into arq."""
     async with tenant_session(tenant.org_id) as session:
         run_row = (
             await session.execute(
@@ -259,6 +264,8 @@ async def replay_run(
                 )
             )
         ).scalar_one()
+        prev_run_status = run_row.status
+        prev_event_status = event_row.status
         try:
             webhook_event_id = prepare_run_for_replay(run_row, event_row)
         except ValueError as exc:
@@ -267,12 +274,43 @@ async def replay_run(
                 detail=str(exc),
             ) from exc
 
-    await arq_pool.enqueue_job(
-        "process_webhook_event",
-        str(webhook_event_id),
-        str(tenant.org_id),
-        _job_id=f"replay:{tenant.org_id}:{webhook_event_id}:{uuid4().hex[:8]}",
-    )
+    try:
+        await arq_pool.enqueue_job(
+            "process_webhook_event",
+            str(webhook_event_id),
+            str(tenant.org_id),
+            _job_id=f"replay:{tenant.org_id}:{webhook_event_id}:{uuid4().hex[:8]}",
+        )
+    except Exception as exc:
+        err_msg = sanitize_error_message(f"Replay enqueue failed: {exc}")
+        async with tenant_session(tenant.org_id) as session:
+            rb_run = (
+                await session.execute(
+                    select(AgentRun).where(AgentRun.id == run_id, AgentRun.org_id == tenant.org_id)
+                )
+            ).scalar_one()
+            rb_evt = (
+                await session.execute(
+                    select(WebhookEvent).where(
+                        WebhookEvent.id == webhook_event_id,
+                        WebhookEvent.org_id == tenant.org_id,
+                    )
+                )
+            ).scalar_one()
+            rb_run.status = prev_run_status
+            rb_run.last_error = err_msg
+            rb_evt.status = prev_event_status
+            rb_evt.last_error = err_msg
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to enqueue replay job; run status restored.",
+        ) from exc
+
+    if request.headers.get("HX-Request") == "true":
+        safe_msg = html.escape(
+            f"Requeued run {run_id} (event {webhook_event_id}). Polling for completion..."
+        )
+        return HTMLResponse(content=safe_msg, status_code=status.HTTP_202_ACCEPTED)
 
     return ReplayResponse(
         status="queued",

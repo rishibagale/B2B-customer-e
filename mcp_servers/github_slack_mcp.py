@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse
 
 from core.config import Settings, get_settings
 from core.database import tenant_session
-from core.http_retry import request_with_retry
+from core.http_retry import NonRetryableUpstreamError, RetryableUpstreamError, request_with_retry
 from core.models import ActionStatus, OutboundAction
 from mcp_servers.auth import MCPJwtAuthMiddleware, get_locked_org_id
 
@@ -285,11 +285,22 @@ async def post_slack_alert(channel: str, text: str) -> dict[str, Any]:
         fallback_webhook_payload={"event": "slack_alert", **json_payload},
     )
     if live_data is not None:
+        if not live_data.get("ok", False):
+            err_code = str(live_data.get("error") or "slack_api_error")
+            if err_code in ("ratelimited", "internal_error", "request_timeout", "service_unavailable"):
+                raise RetryableUpstreamError(
+                    f"Slack API transient error: {err_code}",
+                    status_code=429 if err_code == "ratelimited" else 503,
+                )
+            raise NonRetryableUpstreamError(
+                f"Slack API rejected post_slack_alert: {err_code}",
+                status_code=400,
+            )
         return {
             "org_id": str(org_id),
             "dry_run": False,
             "channel": target_channel,
-            "ok": bool(live_data.get("ok", False)),
+            "ok": True,
             "ts": live_data.get("ts", ""),
             "request_url": request_url,
         }

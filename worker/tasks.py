@@ -3,12 +3,12 @@
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from arq import Retry
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from core.config import get_settings
 from core.database import dialect_insert, tenant_session
@@ -17,18 +17,26 @@ from core.models import (
     REPLAYABLE_RUN_STATUSES,
     ActionStatus,
     AgentRun,
+    Customer,
     EventStatus,
     OutboundAction,
     RunStatus,
     WebhookEvent,
 )
+from core.resilience import TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
 from core.security import sanitize_error_message
-from core.telemetry import measure_latency
+from core.telemetry import measure_latency, trace_span
 from core.triage_rules import resolve_primary_action, should_send_enterprise_slack_alert
-from worker.agent import AgentProtocol, EscalationAgent, normalize_webhook_payload
+from worker.agent import (
+    AgentProtocol,
+    EscalationAgent,
+    mint_worker_mcp_token,
+    normalize_webhook_payload,
+)
 
 logger = logging.getLogger(__name__)
+_STALE_ACTION_SECONDS = 300.0
 
 
 def compute_outbound_idempotency_key(
@@ -65,23 +73,37 @@ async def execute_idempotent_action(
                 status=ActionStatus.IN_PROGRESS,
             )
             .on_conflict_do_nothing(index_elements=["org_id", "idempotency_key"])
+            .returning(OutboundAction.id)
         )
-        await session.execute(insert_stmt)
-
-        existing = (
-            await session.execute(
-                select(OutboundAction).where(
-                    OutboundAction.org_id == org_id,
-                    OutboundAction.idempotency_key == idempotency_key,
-                )
+        inserted_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+        if inserted_id is not None:
+            action_id = inserted_id
+        else:
+            existing_stmt = select(OutboundAction).where(
+                OutboundAction.org_id == org_id,
+                OutboundAction.idempotency_key == idempotency_key,
             )
-        ).scalar_one()
+            if session.get_bind().dialect.name == "postgresql":
+                existing_stmt = existing_stmt.with_for_update()
+            existing = (await session.execute(existing_stmt)).scalar_one()
 
-        if existing.status == ActionStatus.COMPLETED:
-            return dict(existing.response_payload or {}), False
+            if existing.status == ActionStatus.COMPLETED:
+                return dict(existing.response_payload or {}), False
 
-        existing.status = ActionStatus.IN_PROGRESS
-        action_id = existing.id
+            if existing.status == ActionStatus.IN_PROGRESS:
+                updated_at = (
+                    existing.updated_at.replace(tzinfo=UTC)
+                    if existing.updated_at.tzinfo is None
+                    else existing.updated_at
+                )
+                if (datetime.now(UTC) - updated_at) < timedelta(seconds=_STALE_ACTION_SECONDS):
+                    raise RetryableUpstreamError(
+                        f"Outbound action {action_type} ({idempotency_key[:12]}) is in_progress"
+                    )
+
+            existing.status = ActionStatus.IN_PROGRESS
+            existing.updated_at = datetime.now(UTC)
+            action_id = existing.id
 
     try:
         response_payload = await executor()
@@ -240,18 +262,107 @@ async def execute_webhook_event(
         await session.flush()
         run_id = run_row.id
 
+        pinned_state: tuple[TriageOutcome, CustomerContext, str, list[dict[str, Any]]] | None = None
+        if attempt > 1 or event_row.attempt_count > 1:
+            prior_failed = (
+                await session.execute(
+                    select(AgentRun)
+                    .where(
+                        AgentRun.org_id == org_id,
+                        AgentRun.webhook_event_id == webhook_event_id,
+                        AgentRun.status == RunStatus.FAILED,
+                        AgentRun.decision_json.is_not(None),
+                        AgentRun.action_taken != "pending",
+                    )
+                    .order_by(AgentRun.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            cust_row = (
+                (
+                    await session.execute(
+                        select(Customer).where(
+                            Customer.org_id == org_id,
+                            func.lower(Customer.domain) == normalized.sender_domain,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if normalized.sender_domain
+                else None
+            )
+            if prior_failed is not None and cust_row is not None and prior_failed.decision_json:
+                try:
+                    pinned_decision = TriageDecision.model_validate(prior_failed.decision_json)
+                    pinned_customer = CustomerContext(
+                        domain=cust_row.domain,
+                        company_name=cust_row.company_name,
+                        tier=str(cust_row.tier),
+                        arr_usd=cust_row.arr_usd,
+                        sla_minutes=cust_row.sla_minutes,
+                        github_repo=cust_row.github_repo,
+                        slack_channel=cust_row.slack_channel,
+                        found=True,
+                    )
+                    pinned_outcome = TriageOutcome(
+                        decision=pinned_decision,
+                        model_used=prior_failed.model_used,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        cost_usd=0.0,
+                        latency_ms=0.0,
+                        used_fallback=bool(prior_failed.fallback_used),
+                        first_pass_schema_valid=True,
+                    )
+                    pinned_jwt = mint_worker_mcp_token(
+                        normalized,
+                        run_id,
+                        secret=settings.jwt_secret,
+                        ttl_seconds=settings.jwt_ttl_seconds,
+                    )
+                    pinned_state = (
+                        pinned_outcome,
+                        pinned_customer,
+                        pinned_jwt,
+                        list(prior_failed.mcp_tool_calls or []),
+                    )
+                except Exception:  # noqa: BLE001
+                    pinned_state = None
+
     try:
         if settings.dry_run and demo_fault:
             raise RetryableUpstreamError(f"Simulated upstream provider fault ({demo_fault})")
 
-        with measure_latency() as total_timer:
+        with measure_latency() as total_timer, trace_span(
+            "worker.execute_webhook_event",
+            {"org_id": str(org_id), "event_id": str(webhook_event_id), "attempt": attempt},
+        ):
             tool_calls_log: list[dict[str, Any]] = []
-            outcome, customer, jwt_token = await active_agent.triage(
-                normalized, run_id, tool_calls_log=tool_calls_log
-            )
+            if pinned_state is not None:
+                outcome, customer, jwt_token, tool_calls_log = pinned_state
+            else:
+                outcome, customer, jwt_token = await active_agent.triage(
+                    normalized, run_id, tool_calls_log=tool_calls_log
+                )
             decision: TriageDecision = outcome.decision
             executed_actions: list[str] = []
             deduplicated_actions: list[str] = []
+
+            # Persist LLM decision + cost telemetry before outbound dispatch so retries never re-pay
+            # or drift idempotency targets if GitHub/Slack calls fail mid-flight.
+            async with tenant_session(org_id) as session:
+                persisted_run = (
+                    await session.execute(
+                        select(AgentRun).where(AgentRun.id == run_id, AgentRun.org_id == org_id)
+                    )
+                ).scalar_one()
+                persisted_run.model_used = outcome.model_used
+                persisted_run.action_taken = decision.action
+                persisted_run.fallback_used = outcome.used_fallback
+                persisted_run.decision_json = decision.model_dump(mode="json")
+                persisted_run.mcp_tool_calls = tool_calls_log
+                persisted_run.prompt_tokens = outcome.prompt_tokens
+                persisted_run.completion_tokens = outcome.completion_tokens
+                persisted_run.total_cost_usd = outcome.cost_usd
 
             primary_action_type, primary_target = _resolve_primary_action(decision, customer)
             if primary_action_type:

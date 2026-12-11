@@ -16,7 +16,8 @@ mcp = MCPServer("crm-postgres-mcp")
 
 
 def _extract_payload_domain(payload: dict[str, Any]) -> str:
-    inner = payload.get("event") if isinstance(payload.get("event"), dict) else payload
+    raw_inner = payload.get("event")
+    inner = raw_inner if isinstance(raw_inner, dict) else payload
     raw_email = str(
         payload.get("from_email")
         or inner.get("user_email")

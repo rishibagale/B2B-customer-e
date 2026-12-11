@@ -78,7 +78,7 @@ def search_seeded_open_issues(
     """Simulate GitHub MCP open-issue search against deterministic fixture issues."""
     q = query.lower()
     extras = list(extra_issues or [])
-    matched: list[dict[str, Any]] = []
+    matched: list[tuple[int, dict[str, Any]]] = []
     for issue in SEEDED_OPEN_ISSUES:
         score = sum(1 for kw in issue["match_keywords"] if kw in q)
         if score >= 1 or any(tok in issue["title"].lower() for tok in q.split() if len(tok) > 3):

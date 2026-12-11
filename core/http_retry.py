@@ -12,7 +12,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
 _HTTP_CLIENT_ERROR_MIN = 400
 _HTTP_TOO_MANY_REQUESTS = 429
 _MAX_RETRY_AFTER_SECONDS = 30.0
@@ -77,7 +77,7 @@ async def request_with_retry(
     sleep: Any = asyncio.sleep,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Execute an HTTP request with retry backoff on 429, 502/503/504, and network errors."""
+    """Execute an HTTP request with retry backoff on 429, transient 5xx/529, and network errors."""
     retrying = AsyncRetrying(
         stop=stop_after_attempt(max_attempts),
         wait=_RetryAfterOrExponentialWait(initial=base_wait, max_wait=max_wait),

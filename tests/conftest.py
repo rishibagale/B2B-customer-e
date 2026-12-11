@@ -20,8 +20,23 @@ from sqlalchemy import delete, event
 
 from api.main import app as fastapi_app
 from core.config import get_settings
-from core.database import admin_session, configure_engines, dispose_engines, get_app_engine
-from core.models import ApiKey, Base, Customer, CustomerTier, Organization
+from core.database import (
+    admin_session,
+    configure_engines,
+    dispose_engines,
+    get_app_engine,
+    tenant_session,
+)
+from core.models import (
+    AgentRun,
+    ApiKey,
+    Base,
+    Customer,
+    CustomerTier,
+    Organization,
+    OutboundAction,
+    WebhookEvent,
+)
 from core.security import generate_api_key
 from mcp_servers.crm_postgres_mcp import create_app as create_crm_app
 from mcp_servers.github_slack_mcp import create_app as create_gh_slack_app
@@ -220,11 +235,6 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
             [
                 Organization(id=org_a_id, name=f"Org A {suffix}", slug=f"org-a-{suffix}"),
                 Organization(id=org_b_id, name=f"Org B {suffix}", slug=f"org-b-{suffix}"),
-            ]
-        )
-        await session.flush()
-        session.add_all(
-            [
                 ApiKey(
                     org_id=org_a_id,
                     name="org-a-test",
@@ -239,27 +249,34 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
                     key_hash=hash_b,
                     is_active=True,
                 ),
-                Customer(
-                    org_id=org_a_id,
-                    domain="stripe-enterprise.com",
-                    company_name="Stripe Enterprise",
-                    tier=CustomerTier.ENTERPRISE,
-                    arr_usd=240000,
-                    sla_minutes=30,
-                    github_repo="acme-cloud/core-platform",
-                    slack_channel="#escalations-enterprise",
-                ),
-                Customer(
-                    org_id=org_b_id,
-                    domain="wayne-enterprise.com",
-                    company_name="Wayne Enterprises",
-                    tier=CustomerTier.GROWTH,
-                    arr_usd=48000,
-                    sla_minutes=240,
-                    github_repo="globex-systems/cloud-api",
-                    slack_channel="#escalations-growth",
-                ),
             ]
+        )
+
+    async with tenant_session(org_a_id) as session:
+        session.add(
+            Customer(
+                org_id=org_a_id,
+                domain="stripe-enterprise.com",
+                company_name="Stripe Enterprise",
+                tier=CustomerTier.ENTERPRISE,
+                arr_usd=240000,
+                sla_minutes=30,
+                github_repo="acme-cloud/core-platform",
+                slack_channel="#escalations-enterprise",
+            )
+        )
+    async with tenant_session(org_b_id) as session:
+        session.add(
+            Customer(
+                org_id=org_b_id,
+                domain="wayne-enterprise.com",
+                company_name="Wayne Enterprises",
+                tier=CustomerTier.GROWTH,
+                arr_usd=48000,
+                sla_minutes=240,
+                github_repo="globex-systems/cloud-api",
+                slack_channel="#escalations-growth",
+            )
         )
 
     tenant_a = TenantFixture(
@@ -278,6 +295,12 @@ async def isolated_tenants(db_setup: str) -> AsyncIterator[tuple[TenantFixture, 
     try:
         yield tenant_a, tenant_b
     finally:
+        for oid in (org_a_id, org_b_id):
+            async with tenant_session(oid) as session:
+                await session.execute(delete(AgentRun).where(AgentRun.org_id == oid))
+                await session.execute(delete(OutboundAction).where(OutboundAction.org_id == oid))
+                await session.execute(delete(WebhookEvent).where(WebhookEvent.org_id == oid))
+                await session.execute(delete(Customer).where(Customer.org_id == oid))
         async with admin_session() as session:
             await session.execute(
                 delete(Organization).where(Organization.id.in_([org_a_id, org_b_id]))
