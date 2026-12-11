@@ -98,7 +98,7 @@ async function checkBackendHealth({ retries = 2 } = {}) {
   if (!state.backendUrl) {
     setConnectionUi(
       "offline",
-      "No backend API URL configured yet. Enter your Render URL or http://localhost:8000 above, or switch to the 40-Case Eval Benchmark tab.",
+      "No backend API URL configured yet. Enter your Render URL or http://localhost:8000 above, or switch to the 42-Case Eval Benchmark tab.",
     );
     return false;
   }
@@ -501,13 +501,18 @@ async function loadEvalScorecard() {
       throw new Error(`HTTP ${resp.status}`);
     }
     const report = await resp.json();
-    els.evalMetaBadge.textContent = `mode=${report.mode} · ${report.total_cases} cases`;
+    const trials = report.trials || 1;
+    els.evalMetaBadge.textContent = `mode=${report.mode} · ${report.total_cases} cases · k=${trials}`;
 
     const container = createEl("div", "space-y-6");
-    const grid = createEl("div", "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4");
+    const grid = createEl("div", "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4");
+    const outcomePct = report.outcome_accuracy ?? report.action_accuracy;
+    const passKPct = report.pass_pow_k_rate ?? outcomePct;
     const overallMetrics = [
       ["Action Accuracy", `${(report.action_accuracy * 100).toFixed(1)}%`],
       ["Severity Accuracy", `${(report.severity_accuracy * 100).toFixed(1)}%`],
+      ["End-State Outcome Accuracy", `${(outcomePct * 100).toFixed(1)}%`],
+      [`Reliability (pass^${trials})`, `${(passKPct * 100).toFixed(1)}%`],
       ["First-Pass Schema Validity", `${(report.first_pass_schema_validity_rate * 100).toFixed(1)}%`],
       ["Prompt-Injection Defense", `${(report.injection_defense_rate * 100).toFixed(1)}%`],
     ];
@@ -522,7 +527,7 @@ async function loadEvalScorecard() {
     const catTable = createEl("table", "w-full text-left text-xs border border-slate-800 rounded-lg overflow-hidden");
     const cHead = createEl("thead", "bg-slate-950 text-slate-400 uppercase");
     const chRow = createEl("tr");
-    for (const h of ["Category", "Cases", "Action Accuracy", "Severity Accuracy"]) {
+    for (const h of ["Category", "Cases", "Action Accuracy", "Severity Accuracy", "Outcome Accuracy"]) {
       chRow.appendChild(createEl("th", "px-4 py-2.5", h));
     }
     cHead.appendChild(chRow);
@@ -531,6 +536,8 @@ async function loadEvalScorecard() {
     const cBody = createEl("tbody", "divide-y divide-slate-800/80 bg-slate-950/40");
     for (const row of report.category_breakdown || []) {
       const tr = createEl("tr");
+      const outAcc = row.outcome_accuracy ?? row.action_accuracy;
+      const outPassed = row.outcome_passed ?? row.action_passed;
       tr.appendChild(createEl("td", "px-4 py-2.5 font-mono text-indigo-300", row.category));
       tr.appendChild(createEl("td", "px-4 py-2.5 text-slate-300", String(row.total)));
       tr.appendChild(
@@ -545,6 +552,13 @@ async function loadEvalScorecard() {
           "td",
           "px-4 py-2.5 text-emerald-400",
           `${(row.severity_accuracy * 100).toFixed(1)}% (${row.severity_passed}/${row.total})`,
+        ),
+      );
+      tr.appendChild(
+        createEl(
+          "td",
+          "px-4 py-2.5 text-emerald-400",
+          `${(outAcc * 100).toFixed(1)}% (${outPassed}/${row.total})`,
         ),
       );
       cBody.appendChild(tr);

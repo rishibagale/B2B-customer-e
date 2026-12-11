@@ -2,7 +2,6 @@
 
 import json
 import logging
-import re
 from collections.abc import Callable
 from email.utils import parseaddr
 from typing import Any, Protocol
@@ -16,21 +15,10 @@ from mcp.client.streamable_http import streamable_http_client
 from core.config import Settings, get_settings
 from core.resilience import LLMRouter, TriageOutcome
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
-from core.security import mint_internal_mcp_jwt, sanitize_inbound_text
+from core.security import mint_internal_mcp_jwt, sanitize_inbound_text, sanitize_untrusted_text
 from core.telemetry import measure_latency
 
 logger = logging.getLogger(__name__)
-
-_TAG_BREAKOUT_RE = re.compile(
-    r"<\s*/?\s*(untrusted_message|system|instructions|tool_call)\b[^>]*>",
-    re.IGNORECASE,
-)
-
-
-def sanitize_untrusted_text(raw_text: str) -> str:
-    """Strip control bytes and neutralize XML prompt-boundary breakout tags."""
-    cleaned = sanitize_inbound_text(raw_text)
-    return _TAG_BREAKOUT_RE.sub("[escaped-tag]", cleaned)
 
 
 def wrap_untrusted_message(event: NormalizedEscalationEvent) -> str:

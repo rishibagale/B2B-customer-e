@@ -25,6 +25,7 @@ from core.models import (
 from core.schemas import CustomerContext, NormalizedEscalationEvent, TriageDecision
 from core.security import sanitize_error_message
 from core.telemetry import measure_latency
+from core.triage_rules import resolve_primary_action, should_send_enterprise_slack_alert
 from worker.agent import AgentProtocol, EscalationAgent, normalize_webhook_payload
 
 logger = logging.getLogger(__name__)
@@ -123,13 +124,7 @@ async def execute_idempotent_action(
 def _resolve_primary_action(
     decision: TriageDecision, customer: CustomerContext
 ) -> tuple[str, str]:
-    if decision.action == "create_issue":
-        return "create_issue", customer.github_repo
-    if decision.action == "append_duplicate":
-        return "comment_issue", f"{customer.github_repo}#{decision.existing_issue_number}"
-    if decision.action == "escalate_sla":
-        return "slack_alert", customer.slack_channel
-    return "", ""
+    return resolve_primary_action(decision, customer)
 
 
 async def _dispatch_ledgered_action(
@@ -275,10 +270,7 @@ async def execute_webhook_event(
                     deduplicated_actions=deduplicated_actions,
                 )
 
-            should_alert_slack = (
-                decision.action not in ("ignore_noise", "escalate_sla")
-                and (customer.tier == "enterprise" or decision.severity == "sev1_critical")
-            )
+            should_alert_slack = should_send_enterprise_slack_alert(decision, customer)
             if should_alert_slack:
                 await _dispatch_ledgered_action(
                     active_agent=active_agent,

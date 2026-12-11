@@ -72,9 +72,12 @@ def public_seeded_issues() -> list[dict[str, Any]]:
     ]
 
 
-def search_seeded_open_issues(query: str) -> list[dict[str, Any]]:
-    """Simulate GitHub MCP open-issue search against the 6 deterministic fixture issues."""
+def search_seeded_open_issues(
+    query: str, extra_issues: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Simulate GitHub MCP open-issue search against deterministic fixture issues."""
     q = query.lower()
+    extras = list(extra_issues or [])
     matched: list[dict[str, Any]] = []
     for issue in SEEDED_OPEN_ISSUES:
         score = sum(1 for kw in issue["match_keywords"] if kw in q)
@@ -83,7 +86,7 @@ def search_seeded_open_issues(query: str) -> list[dict[str, Any]]:
 
     matched.sort(key=lambda item: item[0], reverse=True)
     if matched:
-        return [
+        base = [
             {
                 "number": item[1]["number"],
                 "title": item[1]["title"],
@@ -92,7 +95,8 @@ def search_seeded_open_issues(query: str) -> list[dict[str, Any]]:
             }
             for item in matched[:5]
         ]
-    return public_seeded_issues()
+        return extras + base
+    return extras + public_seeded_issues()
 
 
 def build_eval_tool_executor(
@@ -100,6 +104,7 @@ def build_eval_tool_executor(
     locked_org_id: UUID,
     customer: CustomerContext,
     recent_escalations: list[dict[str, Any]] | None = None,
+    extra_issues: list[dict[str, Any]] | None = None,
 ) -> Callable[[str, dict[str, Any]], Awaitable[Any]]:
     """Build an in-memory mocked MCP tool handler returning seeded CRM/GitHub fixtures."""
 
@@ -124,7 +129,7 @@ def build_eval_tool_executor(
                 "org_id": str(locked_org_id),
                 "dry_run": True,
                 "repo": str(arguments.get("repo") or customer.github_repo),
-                "issues": search_seeded_open_issues(query),
+                "issues": search_seeded_open_issues(query, extra_issues=extra_issues),
             }
         raise ValueError(f"Unexpected tool call during eval: {tool_name}")
 

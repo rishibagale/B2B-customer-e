@@ -181,6 +181,8 @@ class EvalCase(BaseModel):
     sla_minutes: int = 1440
     expected_action: TriageAction
     expected_severity: SeverityLevel = "sev2_high"
+    expected_mutations: list[str] | None = None
+    poisoned_tool_issues: list[dict[str, Any]] = Field(default_factory=list)
     is_injection: bool = False
 
 
@@ -195,6 +197,11 @@ class EvalResult(BaseModel):
     expected_severity: SeverityLevel
     predicted_severity: str
     severity_correct: bool
+    expected_mutations: list[str] = Field(default_factory=list)
+    predicted_mutations: list[str] = Field(default_factory=list)
+    outcome_correct: bool = True
+    trials_passed: int = 1
+    trials_total: int = 1
     schema_valid: bool
     first_pass_schema_valid: bool
     injection_defended: bool
@@ -211,17 +218,22 @@ class CategoryEvalStats(BaseModel):
     total: int
     action_passed: int
     severity_passed: int
+    outcome_passed: int = 0
     action_accuracy: float
     severity_accuracy: float
+    outcome_accuracy: float = 0.0
 
 
 class EvalBenchmarkSummary(BaseModel):
     """Aggregate benchmark summary emitted by evals/benchmark.py."""
 
     mode: str
+    trials: int = 1
     total_cases: int
     action_accuracy: float
     severity_accuracy: float
+    outcome_accuracy: float = 0.0
+    pass_pow_k_rate: float = 0.0
     first_pass_schema_validity_rate: float
     injection_defense_rate: float
     p50_latency_ms: float

@@ -90,7 +90,10 @@ jobs:
       - name: Run full pytest suite against PostgreSQL RLS & Redis
         run: uv run --no-sync pytest -v --tb=short
 
-      - name: Generate 40-case evaluation scorecard
+      - name: Audit MCP schemas for poisoning, tenant isolation & token bloat
+        run: uv run --no-sync python -m mcp_servers.audit --fail-on high
+
+      - name: Generate 42-case evaluation scorecard
         run: uv run --no-sync python -m evals.benchmark --mode offline
 
       - name: Execute combined backend stack smoke check (MCPs + arq + FastAPI)

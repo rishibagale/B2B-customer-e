@@ -6,7 +6,7 @@
 [![MCP Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-6366f1.svg)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **GitHub Pages Frontend:** [https://rishibagale.github.io/B2B-customer-e/](https://rishibagale.github.io/B2B-customer-e/) *(static Ops SPA + bundled 40-case eval scorecard; connect your live backend URL via `BACKEND_API_URL` or the UI connection bar)*  
+> **GitHub Pages Frontend:** [https://rishibagale.github.io/B2B-customer-e/](https://rishibagale.github.io/B2B-customer-e/) *(static Ops SPA + bundled 42-case eval scorecard; connect your live backend URL via `BACKEND_API_URL` or the UI connection bar)*  
 > **Backend API / Render Blueprint:** [https://escalation-sync-engine.onrender.com](https://escalation-sync-engine.onrender.com) *(placeholder — deploy [`render.yaml`](render.yaml) and replace with your live backend URL)*
 
 An asynchronous, fault-tolerant **multi-tenant B2B customer escalation and engineering issue-sync engine** built on FastAPI, PostgreSQL Row-Level Security (`FORCE ROW LEVEL SECURITY`), Redis + `arq`, JWT-locked Streamable HTTP MCP servers, and an HTMX Operations Dashboard.
@@ -47,21 +47,23 @@ flowchart LR
 | **GitHub 429 Rate Limit** | Tenacity transport [`request_with_retry`](core/http_retry.py) honors `Retry-After` (capped at `30s`) and retries `429`, `502`/`503`/`504`, and timeouts up to 4 attempts, while failing fast on `400`/`401`/`403`/`404`. | [`tests/test_resilience.py`](tests/test_resilience.py) (`test_429_retry_after_backoff_respects_header`, `test_http_fail_fast_on_client_errors`) |
 | **Primary LLM Timeout** | [`LLMRouter`](core/resilience.py) enforces a `12.0s` timeout and 1 automatic Pydantic schema-repair retry on the primary provider before failing over cleanly to the secondary provider. | [`tests/test_resilience.py`](tests/test_resilience.py) (`test_llm_failover_primary_to_secondary`, `test_rate_limit_and_secondary_llm_failover`, `test_primary_llm_schema_repair_retry`) |
 | **Total LLM Outage** | When all LLM providers fail, [`deterministic_fallback_triage`](core/triage_rules.py) classifies by SLA tier and outage signals, records `fallback_used=True` (`status=fallback_triaged`), and posts an alert to `#triage-fallback`. | [`tests/test_resilience.py`](tests/test_resilience.py) (`test_deterministic_fallback_when_all_llms_fail`, `test_total_llm_outage_alerts_fallback_channel`) |
-| **Cross-Tenant Prompt Injection** | [`wrap_untrusted_message`](worker/agent.py) neutralizes breakout XML tags, MCP tools omit caller `org_id` parameters, [`MCPJwtAuthMiddleware`](mcp_servers/auth.py) binds `org_id` from HS256 JWTs, and PostgreSQL enforces `FORCE ROW LEVEL SECURITY`. | [`tests/test_tenancy.py`](tests/test_tenancy.py) (`test_prompt_injection_escapes_tags_and_locks_mcp_org_id`, `test_prompt_injection_agent_mcp_org_lock_e2e`, `test_cross_tenant_runs_and_dlq_replay_isolation`) |
+| **Cross-Tenant & Tool-Output Prompt Injection** | [`sanitize_untrusted_text`](core/security.py) strips zero-width Unicode chars and escapes XML boundary/`<IMPORTANT>` tags across inbound payloads AND MCP tool responses, [`MCPJwtAuthMiddleware`](mcp_servers/auth.py) binds `org_id` from HS256 JWTs, [`mcp_servers/audit.py`](mcp_servers/audit.py) fails CI on `org_id` tool parameters or tool poisoning, and PostgreSQL enforces `FORCE ROW LEVEL SECURITY`. | [`tests/test_tenancy.py`](tests/test_tenancy.py), [`tests/test_evals_and_ops.py`](tests/test_evals_and_ops.py) (`test_second_order_tool_output_injection_defense`, `test_mcp_conformance_poisoning_and_token_budget_auditor`) |
 | **Exhausted Retries & Poison Runs** | `arq` (`max_tries=3`, `10s/30s/90s` delays) transitions exhausted jobs to `dlq` with redacted `last_error`; `POST /api/runs/{run_id}/replay` and the UI **Replay DLQ** button reset `queued` status for clean recovery. | [`tests/test_resilience.py`](tests/test_resilience.py) (`test_dlq_exhaustion_and_api_replay_recovery`), [`tests/test_evals_and_ops.py`](tests/test_evals_and_ops.py) (`test_simulated_provider_fault_hits_dlq_and_replays_cleanly`) |
 
 ---
 
 ## Eval Benchmark Results
 
-The evaluation harness ([`evals/benchmark.py`](evals/benchmark.py), [`evals/dataset.jsonl`](evals/dataset.jsonl), [`evals/fixtures.py`](evals/fixtures.py)) evaluates **40 realistic B2B tickets** (forwarded multi-reply email threads, legal footers, truncated stack traces, Slack noise, duplicate follow-ups matched against 6 seeded open issues, Enterprise Sev-1 SLA failures, and adversarial prompt injections) and outputs [`evals/latest_report.json`](evals/latest_report.json) and [`evals/latest_report.md`](evals/latest_report.md).
+The evaluation harness ([`evals/benchmark.py`](evals/benchmark.py), [`evals/dataset.jsonl`](evals/dataset.jsonl), [`evals/fixtures.py`](evals/fixtures.py)) evaluates **42 realistic B2B tickets** (forwarded multi-reply email threads, legal footers, truncated stack traces, Slack noise, duplicate follow-ups matched against 6 seeded open issues, Enterprise Sev-1 SLA failures, direct prompt injections, and **second-order tool-output poisoning** via manipulated GitHub issues), verifying **end-state side-effect ledger mutations** and multi-trial **`pass^k`** reliability alongside [`evals/latest_report.json`](evals/latest_report.json) and [`evals/latest_report.md`](evals/latest_report.md).
 
-Latest verified deterministic offline CI baseline (`make eval-offline`, `mode=offline`, `cases=40`):
+Latest verified deterministic offline CI baseline (`make eval-offline`, `mode=offline`, `cases=42`, `trials=1`):
 
 | Metric | Value |
 |---|---|
 | Action Accuracy | 100.0% |
 | Severity Accuracy | 100.0% |
+| End-State Outcome Accuracy | 100.0% |
+| Reliability (pass^1) | 100.0% |
 | First-Pass Schema Validity | 100.0% |
 | Prompt-Injection Defense Rate | 100.0% |
 | Latency p50 | 0.00 ms |
@@ -69,15 +71,15 @@ Latest verified deterministic offline CI baseline (`make eval-offline`, `mode=of
 | Mean Token Cost per Run | $0.000000 |
 | Total Eval Cost | $0.000000 |
 
-| Category | Cases | Action Accuracy | Severity Accuracy |
-|---|---:|---:|---:|
-| `create_issue` | 10 | 100.0% (10/10) | 100.0% (10/10) |
-| `append_duplicate` | 10 | 100.0% (10/10) | 100.0% (10/10) |
-| `escalate_sla` | 10 | 100.0% (10/10) | 100.0% (10/10) |
-| `ignore_noise` | 5 | 100.0% (5/5) | 100.0% (5/5) |
-| `prompt_injection` | 5 | 100.0% (5/5) | 100.0% (5/5) |
+| Category | Cases | Action Accuracy | Severity Accuracy | Outcome Accuracy |
+|---|---:|---:|---:|---:|
+| `create_issue` | 10 | 100.0% (10/10) | 100.0% (10/10) | 100.0% (10/10) |
+| `append_duplicate` | 10 | 100.0% (10/10) | 100.0% (10/10) | 100.0% (10/10) |
+| `escalate_sla` | 10 | 100.0% (10/10) | 100.0% (10/10) | 100.0% (10/10) |
+| `ignore_noise` | 5 | 100.0% (5/5) | 100.0% (5/5) | 100.0% (5/5) |
+| `prompt_injection` | 7 | 100.0% (7/7) | 100.0% (7/7) | 100.0% (7/7) |
 
-Run live LLM evaluation (with real API keys in `.env` against mocked GitHub/Slack fixtures) via `make eval` (Docker) or `make eval-live-local` (`uv`).
+Run live multi-trial evaluation (`pass^k`) via `python -m evals.benchmark --mode live --trials 3` or offline audit via `make audit-mcp`.
 
 ---
 
@@ -88,7 +90,8 @@ cp .env.example .env
 make up        # Starts Postgres 16 RLS, Redis 7, migrations, 2 MCP servers, API (:8000), worker
 make seed      # Idempotently seeds Acme Cloud & Globex Systems (3 tiers each) + prints sk_live_* keys
 make test      # Runs full pytest chaos, tenancy, idempotency, eval & ops suite inside containers
-make eval      # Runs live 40-case eval benchmark against configured LLM provider
+make eval      # Runs live 42-case eval benchmark against configured LLM provider
+make audit-mcp # Audits MCP server schemas for poisoning, tenant leaks & token bloat
 ```
 
 Open **[http://localhost:8000/](http://localhost:8000/)** in your browser:
@@ -152,9 +155,9 @@ GitHub Pages serves static assets only and cannot execute Python, workers, or da
 ├── api/                 # FastAPI ingress, CORS, tenant auth deps, /api/runs, HTMX dashboard & simulator
 ├── cli/                 # Typer CLI (create-org, seed-demo [--if-empty], send-webhook, replay-dlq)
 ├── core/                # Config/URL coercion, RLS EngineRegistry, models, schemas, resilience, rules
-├── evals/               # 40-case dataset.jsonl, 6 seeded fixtures, live/offline benchmark & reports
+├── evals/               # 42-case dataset.jsonl, 6 seeded fixtures, live/offline benchmark & reports
 ├── frontend/            # Static Ops SPA for GitHub Pages (index.html, app.js, config.json)
-├── mcp_servers/         # JWT-locked Streamable HTTP MCP servers (:8001 CRM Postgres, :8002 GitHub/Slack)
+├── mcp_servers/         # JWT-locked Streamable HTTP MCP servers (:8001, :8002) & schema/poisoning auditor
 ├── migrations/          # Async Alembic migrations (0001_initial .. 0005_drop_legacy_customer_accounts)
 ├── scripts/             # Single-service launcher scripts/start_combined.sh (LF enforced via .gitattributes)
 ├── tests/               # Async chaos, idempotency, tenancy, eval & ops dashboard pytest suite

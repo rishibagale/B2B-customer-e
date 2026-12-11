@@ -1,4 +1,4 @@
-.PHONY: up down build logs migrate seed test test-local eval eval-local verify-imports lint
+.PHONY: up down build logs migrate seed test test-local eval eval-offline eval-live-local audit-mcp verify-imports lint
 
 UV_PY := uv run --python 3.12
 
@@ -35,8 +35,11 @@ eval-offline:
 eval-live-local:
 	$(UV_PY) python -m evals.benchmark --mode live
 
+audit-mcp:
+	$(UV_PY) python -m mcp_servers.audit --fail-on high
+
 verify-imports:
-	$(UV_PY) python -c "import core.config, core.database, core.demo_scenarios, core.http_retry, core.models, core.schemas, core.security, core.resilience, core.telemetry, core.triage_rules, api.main, api.deps, api.routes.webhooks, api.routes.runs, api.routes.dashboard, worker.main, worker.tasks, worker.agent, mcp_servers.auth, mcp_servers.crm_postgres_mcp, mcp_servers.github_slack_mcp, cli.main, evals.fixtures, evals.benchmark; print('ALL_IMPORTS_OK')"
+	$(UV_PY) python -c "import core.config, core.database, core.demo_scenarios, core.http_retry, core.models, core.schemas, core.security, core.resilience, core.telemetry, core.triage_rules, api.main, api.deps, api.routes.webhooks, api.routes.runs, api.routes.dashboard, worker.main, worker.tasks, worker.agent, mcp_servers.audit, mcp_servers.auth, mcp_servers.crm_postgres_mcp, mcp_servers.github_slack_mcp, cli.main, evals.fixtures, evals.benchmark; print('ALL_IMPORTS_OK')"
 
 lint:
 	$(UV_PY) ruff check .
