@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 import respx
+from alembic.script import ScriptDirectory
 from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 
@@ -763,5 +764,12 @@ async def test_mcp_conformance_poisoning_and_token_budget_auditor() -> None:
     assert "tool_poisoning" in checks
     assert "tenant_scope_isolation" in checks
     assert all(f.severity == AuditSeverity.HIGH for f in rogue_report.findings)
+
+
+def test_alembic_revision_ids_fit_postgres_varchar32() -> None:
+    """Every Alembic revision ID fits PostgreSQL's default alembic_version.version_num VARCHAR(32)."""
+    script_dir = ScriptDirectory(str(REPO_ROOT / "migrations"))
+    for rev in script_dir.walk_revisions():
+        assert len(rev.revision) <= 32, f"Revision ID '{rev.revision}' exceeds VARCHAR(32)"
 
 

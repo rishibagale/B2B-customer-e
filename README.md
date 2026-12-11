@@ -158,7 +158,7 @@ GitHub Pages serves static assets only and cannot execute Python, workers, or da
 ├── evals/               # 42-case dataset.jsonl, 6 seeded fixtures, live/offline benchmark & reports
 ├── frontend/            # Static Ops SPA for GitHub Pages (index.html, app.js, config.json)
 ├── mcp_servers/         # JWT-locked Streamable HTTP MCP servers (:8001, :8002) & schema/poisoning auditor
-├── migrations/          # Async Alembic migrations (0001_initial .. 0005_drop_legacy_customer_accounts)
+├── migrations/          # Async Alembic migrations (0001_initial .. 0005_drop_customer_accounts)
 ├── scripts/             # Single-service launcher scripts/start_combined.sh (LF enforced via .gitattributes)
 ├── tests/               # Async chaos, idempotency, tenancy, eval & ops dashboard pytest suite
 ├── worker/              # arq worker settings, ledgered task execution & MCP agent orchestrator
